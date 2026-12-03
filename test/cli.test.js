@@ -2522,6 +2522,106 @@ test('push acts by default while --dry-run preserves the commit and remote refs'
   assert.notEqual(gitAt(repo, ['rev-parse', 'HEAD']), headBefore);
   assert.notEqual(gitAt(repo, ['ls-remote', 'origin', 'refs/heads/main']).split(/\s+/)[0], remoteBefore);
 });
+
+test('push publishes repository-only allowlist paths without installing them and excludes ignored outputs', async (t) => {
+  const { root, repo, bare } = await pushFixture(t);
+  const manifestPath = path.join(repo, 'pi-sync.json');
+  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  manifest.publishOnly = ['evals/**', '.gitignore', 'README.md', 'tests/**'];
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  await fs.writeFile(path.join(repo, '.gitignore'), 'resources/skills/hello/ignored.txt\n/evals/report.json\n');
+  await fs.writeFile(path.join(repo, 'README.md'), '# Setup repository notes\n');
+  await fs.mkdir(path.join(repo, 'evals', 'cases'), { recursive: true });
+  await fs.writeFile(path.join(repo, 'evals', 'cases', 'basic.json'), '{"case":"basic"}\n');
+  await fs.writeFile(path.join(repo, 'evals', 'report.json'), '{"generated":true}\n');
+  await fs.mkdir(path.join(repo, 'tests', 'unit'), { recursive: true });
+  await fs.writeFile(path.join(repo, 'tests', 'unit', 'eval.test.js'), 'test("eval", () => {});\n');
+
+  const agentDir = path.join(root, 'agent');
+  await fs.mkdir(agentDir);
+  const applied = run(['apply', '--repo', repo, '--agent-dir', agentDir]);
+  assert.equal(applied.status, 0, `${applied.stderr}\n${applied.stdout}`);
+  await assert.rejects(fs.access(path.join(agentDir, 'evals')));
+  await assert.rejects(fs.access(path.join(agentDir, 'tests')));
+
+  const preview = run(['push', '--dry-run', '--repo', repo]);
+  assert.equal(preview.status, 0, `${preview.stderr}\n${preview.stdout}`);
+  const plan = result(preview);
+  assert.deepEqual(plan.changes.map((item) => item.path).sort(), [
+    '.gitignore', 'README.md', 'evals/cases/basic.json', 'pi-sync.json', 'tests/unit/eval.test.js',
+  ]);
+  assert.doesNotMatch(plan.patch, /generated/);
+
+  const published = run(['push', '--repo', repo]);
+  assert.equal(published.status, 0, `${published.stderr}\n${published.stdout}`);
+  const remoteFiles = spawnSync('git', ['--git-dir', bare, 'show', '--format=', '--name-only', 'main'], { encoding: 'utf8' });
+  assert.equal(remoteFiles.status, 0, remoteFiles.stderr);
+  assert.deepEqual(remoteFiles.stdout.trim().split(/\r?\n/).sort(), [
+    '.gitignore', 'README.md', 'evals/cases/basic.json', 'pi-sync.json', 'tests/unit/eval.test.js',
+  ]);
+});
+
+test('manifest rejects publishOnly paths that overlap installable resources', async (t) => {
+  const { root, repo } = await pushFixture(t);
+  const manifestPath = path.join(repo, 'pi-sync.json');
+  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  manifest.publishOnly = ['resources/skills/hello/**'];
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const agentDir = path.join(root, 'agent');
+  await fs.mkdir(agentDir);
+
+  const rejected = run(['apply', '--repo', repo, '--agent-dir', agentDir]);
+  assert.equal(rejected.status, 2);
+  assert.match(result(rejected).error, /publishOnly path .* overlaps installable resource source/);
+  await assert.rejects(fs.access(path.join(agentDir, 'skills', 'hello')));
+});
+
+test('push accepts ahead commits covered by the repository-only publish allowlist', async (t) => {
+  const { repo } = await pushFixture(t);
+  const manifestPath = path.join(repo, 'pi-sync.json');
+  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  manifest.publishOnly = ['evals/**', '.gitignore', 'README.md', 'tests/**'];
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  gitAt(repo, ['add', '--', 'pi-sync.json']);
+  gitAt(repo, ['commit', '-m', 'declare repository-only publish paths']);
+
+  await fs.mkdir(path.join(repo, 'evals'), { recursive: true });
+  await fs.writeFile(path.join(repo, 'evals', 'ahead.json'), '{"ahead":true}\n');
+  await fs.writeFile(path.join(repo, 'README.md'), '# Ahead repository documentation\n');
+  gitAt(repo, ['add', '--', 'evals/ahead.json', 'README.md']);
+  gitAt(repo, ['commit', '-m', 'add repository-only files']);
+
+  const published = run(['push', '--repo', repo]);
+  assert.equal(published.status, 0, `${published.stderr}\n${published.stdout}`);
+  assert.deepEqual(result(published).changes.map((item) => item.path).sort(), [
+    'README.md', 'evals/ahead.json', 'pi-sync.json',
+  ]);
+});
+
+test('push blocks ahead paths outside publishOnly even when their names share its prefix', async (t) => {
+  const { repo, bare } = await pushFixture(t);
+  const manifestPath = path.join(repo, 'pi-sync.json');
+  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  manifest.publishOnly = ['evals/**'];
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  gitAt(repo, ['add', '--', 'pi-sync.json']);
+  gitAt(repo, ['commit', '-m', 'declare eval publish paths']);
+
+  await fs.mkdir(path.join(repo, 'evals-sibling'), { recursive: true });
+  await fs.writeFile(path.join(repo, 'evals-sibling', 'outside.json'), '{"outside":true}\n');
+  gitAt(repo, ['add', '--', 'evals-sibling/outside.json']);
+  gitAt(repo, ['commit', '-m', 'add a path outside the publish allowlist']);
+  const headBefore = gitAt(repo, ['rev-parse', 'HEAD']);
+  const remoteBefore = gitAt(bare, ['rev-parse', 'refs/heads/main']);
+
+  const blocked = run(['push', '--repo', repo]);
+  assert.equal(blocked.status, 1);
+  assert.equal(result(blocked).errorCode, 'PUSH_BLOCKED');
+  assert.match(result(blocked).error, /unrelated local commits/);
+  assert.equal(gitAt(repo, ['rev-parse', 'HEAD']), headBefore);
+  assert.equal(gitAt(bare, ['rev-parse', 'refs/heads/main']), remoteBefore);
+});
+
 test('push preview and publish include only explicit managed, non-ignored paths and preserve unrelated staging', async (t) => {
   const { repo, bare } = await pushFixture(t);
   const ignoredFile = path.join(repo, 'resources', 'skills', 'hello', 'ignored.txt');

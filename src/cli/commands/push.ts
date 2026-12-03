@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { GITATTRIBUTES_FILE, LOCK_FILE, MANIFEST_FILE, RESOURCE_RULES, isRecord, type RepositoryDeclarations } from '../manifest.js';
+import { GITATTRIBUTES_FILE, LOCK_FILE, MANIFEST_FILE, RESOURCE_RULES, isRecord, pathsOverlap, validatePublishOnlyPaths, type RepositoryDeclarations } from '../manifest.js';
 import os from 'node:os';
 import { gitResult } from '../process.js';
 import { findLikelySecrets, findLikelySecretsInText } from '../resource-operations.js';
@@ -12,7 +12,7 @@ interface PushBlockedError extends Error {
   details?: unknown;
 }
 
-// One managed change in the push report: a staged working-tree change
+// One publishable change in the push report: a staged working-tree change
 // (status like `A`/`M`/`D`) or a previously committed managed path
 // (status `committed`, with its commit id).
 export interface PushChange {
@@ -24,7 +24,7 @@ export interface PushChange {
 export interface PushInput {
   repo: string;
   declarations: RepositoryDeclarations;
-  // Preview mode is selected with --dry-run; otherwise the managed-only commit and fast-forward push run.
+  // Preview mode is selected with --dry-run; otherwise the allowlisted commit and fast-forward push run.
   publish?: boolean;
   // Optional subject for the new managed-only commit this run creates,
   // passed as a process argument. It never rewrites existing commits and
@@ -68,17 +68,21 @@ async function requireGit(repo: string, args: string[], message: string, extraEn
   return result.output;
 }
 
-function managedGitPath(relative: string, resourceSources: string[]) {
-  return relative === MANIFEST_FILE || relative === LOCK_FILE || relative === GITATTRIBUTES_FILE || resourceSources.some((source) => relative === source || relative.startsWith(`${source}/`));
+function publishableGitPath(relative: string, resourceSources: string[], publishOnly: string[]) {
+  return relative === MANIFEST_FILE || relative === LOCK_FILE || relative === GITATTRIBUTES_FILE ||
+    resourceSources.some((source) => relative === source || relative.startsWith(`${source}/`)) ||
+    publishOnly.some((pattern) => pattern.endsWith('/**')
+      ? relative.startsWith(`${pattern.slice(0, -3)}/`)
+      : relative === pattern);
 }
 
-// Returns the resource sources declared in the setup manifest at the given
-// commit, or an empty list when that commit predates the manifest. Malformed
-// manifests at ahead commits fail closed so they are reconciled manually.
-async function managedSourcesAtCommit(repo: string, ref: string): Promise<string[]> {
+// Returns publish declarations from the setup manifest at the given commit, or
+// empty declarations when that commit predates the manifest. Malformed manifests
+// at ahead commits fail closed so they are reconciled manually.
+async function declarationsAtCommit(repo: string, ref: string): Promise<{ resourceSources: string[]; publishOnly: string[] }> {
   const listed = await gitResult(repo, ['ls-tree', ref, '--', MANIFEST_FILE]);
   if (listed.status !== 0) throw gitFailure('Could not inspect the setup manifest at an ahead commit; push stopped safely', { ref, gitStatus: listed.status });
-  if (!listed.output) return [];
+  if (!listed.output) return { resourceSources: [], publishOnly: [] };
   const shown = await gitResult(repo, ['show', `${ref}:${MANIFEST_FILE}`]);
   if (shown.status !== 0) throw gitFailure('Could not read the setup manifest at an ahead commit; push stopped safely', { ref, gitStatus: shown.status });
   let manifest;
@@ -88,7 +92,17 @@ async function managedSourcesAtCommit(repo: string, ref: string): Promise<string
   if (!isRecord(manifest) || !Array.isArray(manifest.resources)) {
     throw gitFailure('The setup manifest at an ahead commit is malformed; reconcile the branch manually before pushing', { ref });
   }
-  return manifest.resources.filter((item: any) => isRecord(item) && typeof item.source === 'string').map((item: any) => item.source);
+  let publishOnly: string[];
+  try { publishOnly = manifest.publishOnly === undefined ? [] : validatePublishOnlyPaths(manifest.publishOnly); } catch (error) {
+    throw gitFailure(`The setup manifest publishOnly allowlist at an ahead commit is invalid: ${error.message}`, { ref });
+  }
+  const resourceSources = manifest.resources.filter((item: any) => isRecord(item) && typeof item.source === 'string').map((item: any) => item.source);
+  for (const pattern of publishOnly) {
+    const path = pattern.endsWith('/**') ? pattern.slice(0, -3) : pattern;
+    const overlap = resourceSources.find((source) => pathsOverlap(path, source));
+    if (overlap) throw gitFailure(`The setup manifest publishOnly path overlaps an installable resource source: ${pattern} and ${overlap}`, { ref });
+  }
+  return { resourceSources, publishOnly };
 }
 
 function parseNameStatus(output: string): PushChange[] {
@@ -106,7 +120,7 @@ function parseNameStatus(output: string): PushChange[] {
 // leaves the repository broken (for example, managed content deleted without
 // a matching manifest update) unpublishable even when a later commit repairs
 // the state and HEAD itself validates. Commits that predate the manifest are
-// accepted, mirroring managedSourcesAtCommit.
+// accepted, mirroring declarationsAtCommit.
 async function validateAheadCommitTree(repo: string, commit: string): Promise<void> {
   // -t includes directory entries: without it the recursive listing contains
   // only blobs, so a valid directory resource source would look missing.
@@ -178,7 +192,7 @@ async function validateAheadCommitTree(repo: string, commit: string): Promise<vo
 
 // The managed-only push workflow: it previews the managed-only commit, then
 // by default stages and commits only managed paths (manifest, lockfile,
-// declared resource sources, and deletions of previously managed paths),
+// declared resource sources, repository-only publish paths, and deletions of previously managed paths),
 // publishes already-committed managed-only ahead commits, and performs an
 // ordinary fast-forward push. Every safeguard (secret review, unrelated
 // commits, remote divergence, ignored paths, ahead-commit tree validation,
@@ -214,7 +228,7 @@ export async function runPush({ repo, declarations, publish = false, message }: 
   if (!Number.isInteger(ahead) || !Number.isInteger(behind)) throw gitFailure('Git returned an invalid upstream comparison', { upstream });
   if (behind > 0) throw gitFailure('The upstream has advanced; reconcile the remote changes before pushing (Pi Sync will not merge or rewrite history)', { upstream, ahead, behind });
 
-  const allowed = (relative: string) => managedGitPath(relative, resourceSources);
+  const allowed = (relative: string) => publishableGitPath(relative, resourceSources, declarations.publishOnly);
   let existingAheadChanges: PushChange[] = [];
   if (ahead > 0) {
     const commits = (await requireGit(repo, ['rev-list', '--reverse', `${upstream}..HEAD`], 'Could not inspect local commits ahead of upstream')).split(/\r?\n/).filter(Boolean);
@@ -229,9 +243,11 @@ export async function runPush({ repo, declarations, publish = false, message }: 
       // Together these cover commits that add, edit, or remove managed paths,
       // including removal commits whose deleted paths the current manifest no
       // longer manages, while genuinely unrelated paths still stop the push.
-      const commitSources = await managedSourcesAtCommit(repo, commit);
-      const parentSources = parentFields.length > 1 ? await managedSourcesAtCommit(repo, parentFields[1]) : [];
-      const commitAllowed = (relative: string) => managedGitPath(relative, [...new Set([...resourceSources, ...commitSources, ...parentSources])]);
+      const commitDeclarations = await declarationsAtCommit(repo, commit);
+      const parentDeclarations = parentFields.length > 1 ? await declarationsAtCommit(repo, parentFields[1]) : { resourceSources: [], publishOnly: [] };
+      const commitAllowed = (relative: string) => publishableGitPath(relative,
+        [...new Set([...resourceSources, ...commitDeclarations.resourceSources, ...parentDeclarations.resourceSources])],
+        [...new Set([...declarations.publishOnly, ...commitDeclarations.publishOnly, ...parentDeclarations.publishOnly])]);
       const unrelated = paths.filter((item) => !commitAllowed(item));
       if (unrelated.length) throw gitFailure('The branch contains unrelated local commits; reconcile them before pushing', { upstream, ahead, commit, unrelatedPaths: unrelated });
       // The commit itself must be a valid repository state, not just a set of
@@ -258,12 +274,17 @@ export async function runPush({ repo, declarations, publish = false, message }: 
     // A removal is published as a deletion of a previously managed path: the
     // current manifest no longer lists the source, but HEAD still does. Track
     // those sources separately so deletions of them can be staged, while
-    // untracked content is still only accepted for currently managed paths.
-    const headSources = await managedSourcesAtCommit(repo, 'HEAD');
-    const removedSources = headSources.filter((source) => !resourceSources.includes(source));
+    // untracked content is still only accepted for currently allowed paths.
+    const headDeclarations = await declarationsAtCommit(repo, 'HEAD');
+    const removedSources = headDeclarations.resourceSources.filter((source) => !resourceSources.includes(source));
     const removedSourcePath = (relative: string) => removedSources.some((source) => relative === source || relative.startsWith(`${source}/`));
-    const pathspecs = [MANIFEST_FILE, LOCK_FILE, GITATTRIBUTES_FILE, ...resourceSources, ...removedSources].map((item) => `:(top,literal)${item}`);
-    const currentPathspecs = [MANIFEST_FILE, LOCK_FILE, GITATTRIBUTES_FILE, ...resourceSources].map((item) => `:(top,literal)${item}`);
+    const repositoryPathspecs = declarations.publishOnly.map((pattern) => pattern.endsWith('/**')
+      ? `:(top,literal)${pattern.slice(0, -3)}`
+      : `:(top,literal)${pattern}`);
+    const pathspecs = [MANIFEST_FILE, LOCK_FILE, GITATTRIBUTES_FILE, ...resourceSources, ...removedSources].map((item) => `:(top,literal)${item}`)
+      .concat(repositoryPathspecs);
+    const currentPathspecs = [MANIFEST_FILE, LOCK_FILE, GITATTRIBUTES_FILE, ...resourceSources].map((item) => `:(top,literal)${item}`)
+      .concat(repositoryPathspecs);
     const tracked = await requireGit(repo, ['ls-files', '--cached', '-z', '--', ...pathspecs], 'Could not enumerate managed files', env);
     const untracked = await requireGit(repo, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...currentPathspecs], 'Could not enumerate managed files', env);
     const candidates = [...new Set([...tracked.split('\0'), ...untracked.split('\0')].filter(Boolean))];
@@ -286,10 +307,10 @@ export async function runPush({ repo, declarations, publish = false, message }: 
     changes = [...existingAheadChanges, ...changes];
 
     const cachedDiff = await gitResult(repo, ['diff', '--cached', '--quiet'], env);
-    if (cachedDiff.status !== 0 && cachedDiff.status !== 1) throw gitFailure('Could not inspect staged managed changes', { gitStatus: cachedDiff.status });
+    if (cachedDiff.status !== 0 && cachedDiff.status !== 1) throw gitFailure('Could not inspect staged publishable changes', { gitStatus: cachedDiff.status });
     const commitRequired = cachedDiff.status === 1;
     const diffResult = await gitResult(repo, ['diff', '--cached', '--no-ext-diff', '--binary', upstream], env);
-    if (diffResult.status !== 0) throw gitFailure('Could not render the managed-only commit preview', { gitStatus: diffResult.status });
+    if (diffResult.status !== 0) throw gitFailure('Could not render the allowlisted commit preview', { gitStatus: diffResult.status });
     const patch = diffResult.stdout;
     const patchFindings = findLikelySecretsInText(patch, 'staged managed patch');
     if (patchFindings.length) throw gitFailure('Publishable managed changes contain suspected credential material; review and remove it before push', { reviewRequired: patchFindings });

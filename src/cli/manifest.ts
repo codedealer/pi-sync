@@ -89,6 +89,8 @@ export interface PackageState {
 export interface RepositoryDeclarations {
   resources: ResourceDeclaration[];
   settings: SettingsDeclaration[];
+  // Explicit repository-only paths published by push; never installed by apply.
+  publishOnly: string[];
   requiredTools: string[];
   lock: LockFile;
   packageState: PackageState;
@@ -110,6 +112,21 @@ export function validateRelativePath(value: unknown, label: string) {
   if (segments.some((part) => part === '' || part === '.' || part === '..')) {
     throw new Error(`${label} must not contain empty, '.', or '..' path segments`);
   }
+}
+
+
+export function validatePublishOnlyPaths(value: unknown, label = 'publishOnly'): string[] {
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array of repository-relative paths or directory/** patterns`);
+  const paths = value.map((pattern, index) => {
+    if (typeof pattern !== 'string') throw new Error(`${label}[${index}] must be a string`);
+    const directoryPattern = pattern.endsWith('/**');
+    const relative = directoryPattern ? pattern.slice(0, -3) : pattern;
+    if (relative.includes('*')) throw new Error(`${label}[${index}] supports only a trailing /** directory pattern`);
+    validateRelativePath(relative, `${label}[${index}]`);
+    return pattern;
+  });
+  if (new Set(paths).size !== paths.length) throw new Error(`${label} must not contain duplicate paths`);
+  return paths;
 }
 
 export function pathsOverlap(left: string, right: string) {
@@ -270,12 +287,16 @@ export async function validateRepository(repo: string, { allowMissingPins = fals
   }
   if (Object.hasOwn((manifest ?? {}) as Record<string, unknown>, 'settings')) allowedManifestKeys.push('settings');
   if (Object.hasOwn((manifest ?? {}) as Record<string, unknown>, 'requiredTools')) allowedManifestKeys.push('requiredTools');
+  if (Object.hasOwn((manifest ?? {}) as Record<string, unknown>, 'publishOnly')) allowedManifestKeys.push('publishOnly');
   if (!hasExactKeys(manifest, allowedManifestKeys) || (manifest as { schemaVersion?: unknown }).schemaVersion !== 1 ||
       !Array.isArray((manifest as { resources?: unknown }).resources) || !Array.isArray((manifest as { dependencies?: unknown }).dependencies) ||
       ((manifest as { settings?: unknown }).settings !== undefined && !Array.isArray((manifest as { settings?: unknown }).settings))) {
-    throw new Error('Manifest must have schemaVersion 1, resources[], dependencies[], and optional settings[] and requiredTools[] only');
+    throw new Error('Manifest must have schemaVersion 1, resources[], dependencies[], and optional settings[], requiredTools[], and publishOnly[] only');
   }
   const requiredTools = validateRequiredTools((manifest as { requiredTools?: unknown[] }).requiredTools ?? []);
+  const publishOnly = Object.hasOwn((manifest ?? {}) as Record<string, unknown>, 'publishOnly')
+    ? validatePublishOnlyPaths((manifest as { publishOnly?: unknown }).publishOnly)
+    : [];
 
   const lock = await readJson(path.join(repo, LOCK_FILE), 'lockfile');
   const packageState = validatePackageState(manifest, lock, { allowMissingPins }) as PackageState;
@@ -317,6 +338,12 @@ export async function validateRepository(repo: string, { allowMissingPins = fals
     resources.push({ type: entry.type as ResourceType, source: entry.source, target: entry.target, sourcePath, sourceKind });
   }
 
+  for (const pattern of publishOnly) {
+    const path = pattern.endsWith('/**') ? pattern.slice(0, -3) : pattern;
+    const overlap = resources.find((resource) => pathsOverlap(path, resource.source));
+    if (overlap) throw new Error(`publishOnly path ${pattern} overlaps installable resource source ${overlap.source}`);
+  }
+
   const settings: SettingsDeclaration[] = [];
   const settingsTargets = new Set<string>();
   for (const [index, item] of (((manifest as { settings?: unknown[] }).settings) ?? []).entries()) {
@@ -347,7 +374,7 @@ export async function validateRepository(repo: string, { allowMissingPins = fals
     }
     settings.push({ target: entry.target, fields });
   }
-  return { resources, settings, requiredTools, lock: lock as LockFile, packageState };
+  return { resources, settings, requiredTools, publishOnly, lock: lock as LockFile, packageState };
 }
 
 export function packageRevision(item: LockPackage) { return item.type === 'npm' ? item.version : item.commit; }
