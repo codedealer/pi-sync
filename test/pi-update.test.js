@@ -347,6 +347,44 @@ test('pnpm rollback verifies when the content-addressed store relocates the same
   assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
 });
 
+test('stripExtendedPrefix removes Windows extended-length prefixes and restores UNC form', async () => {
+  const { stripExtendedPrefix } = await import('../dist/cli/commands/pi-update.js');
+  assert.equal(stripExtendedPrefix('\\\\?\\C:\\Users\\me\\node_modules'), 'C:\\Users\\me\\node_modules');
+  assert.equal(stripExtendedPrefix('\\\\?\\UNC\\server\\share\\pkg'), '\\\\server\\share\\pkg');
+  assert.equal(stripExtendedPrefix('//?/C:/Users/me/pkg'), 'C:/Users/me/pkg');
+  assert.equal(stripExtendedPrefix('//?/UNC/server/share/pkg'), '\\\\server/share/pkg');
+  assert.equal(stripExtendedPrefix('C:\\Users\\me\\pkg'), 'C:\\Users\\me\\pkg');
+  assert.equal(stripExtendedPrefix('/home/me/pkg'), '/home/me/pkg');
+});
+
+test('pnpm detection accepts an extended-length package path on Windows', async (t) => {
+  if (process.platform !== 'win32') return; // pnpm emits \\?\ prefixed JSON paths only on Windows
+  // pnpm reports the package with the extended-length prefix while pnpm root
+  // --global resolves without it; the containment check must still see the
+  // package as inside the root.
+  const f = await fixture(t, { manager: 'pnpm' });
+  const storePkg = path.join(f.env.PI_GLOBAL_ROOT, '1970-testgen', 'node_modules', ...packageName.split('/'));
+  await fs.mkdir(path.dirname(storePkg), { recursive: true });
+  await fs.rename(f.packageRoot, storePkg);
+  const result = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], { ...f.env, PI_PACKAGE_PATH: `\\\\?\\${storePkg}` });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const output = json(result);
+  assert.equal(output.mode, 'preview');
+  assert.equal(output.installationMethod, 'pnpm');
+  assert.equal(output.localVersion, '1.0.0');
+  assert.ok((await managerCalls(f.log)).includes('list --global --depth 0 --json'), 'package path is resolved from pnpm JSON output');
+
+  // The containment check is preserved: a prefixed path outside the global
+  // root is still not verifiably managed.
+  const f2 = await fixture(t, { manager: 'pnpm' });
+  const outsidePkg = path.join(f2.root, 'outside', 'node_modules', ...packageName.split('/'));
+  await fs.mkdir(path.dirname(outsidePkg), { recursive: true });
+  await fs.rename(f2.packageRoot, outsidePkg);
+  const outside = run(['pi-update', '--dry-run', '--repo', f2.repo, '--agent-dir', f2.agentDir], { ...f2.env, PI_PACKAGE_PATH: `\\\\?\\${outsidePkg}` });
+  assert.notEqual(outside.status, 0);
+  assert.match(json(outside).error, /not verifiably managed by global npm or pnpm/);
+});
+
 test('a pi launcher not provided by a package manager and invalid repository age policies fail closed', async (t) => {
   const f = await fixture(t);
   const rogueDir = path.join(f.root, 'rogue-bin');

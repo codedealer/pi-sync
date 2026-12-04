@@ -102,6 +102,18 @@ async function managerGlobalBin(manager: Manager): Promise<string | null> {
 }
 
 
+// pnpm's JSON output on Windows reports package paths with the
+// extended-length prefix (\\?\C:\...), while the manager's global root
+// resolves without it; path.relative() then sees two different roots and
+// the containment check rejects a package that is inside the root. Strip
+// the prefix (restoring \\ for the \\?\UNC form) so both sides of the
+// comparison share one spelling.
+export function stripExtendedPrefix(p: string): string {
+  if (p.startsWith('\\\\?\\UNC\\') || p.startsWith('//?/UNC/')) return `\\\\${p.slice(8)}`;
+  if (p.startsWith('\\\\?\\') || p.startsWith('//?/')) return p.slice(4);
+  return p;
+}
+
 async function managedPackageRoot(manager: Manager, root: string): Promise<string | null> {
   const directPath = path.join(root, ...PACKAGE_NAME.split('/'));
   try { return await fs.realpath(directPath); }
@@ -115,8 +127,8 @@ async function managedPackageRoot(manager: Manager, root: string): Promise<strin
     const entry = Array.isArray(output) ? output[0] : null;
     const packagePath = entry?.dependencies?.[PACKAGE_NAME]?.path;
     if (typeof packagePath !== 'string' || !path.isAbsolute(packagePath)) return null;
-    const absolutePath = path.resolve(packagePath);
-    const relative = path.relative(root, absolutePath);
+    const absolutePath = path.resolve(stripExtendedPrefix(packagePath));
+    const relative = path.relative(stripExtendedPrefix(root), absolutePath);
     if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
     return await fs.realpath(absolutePath);
   } catch { return null; }
