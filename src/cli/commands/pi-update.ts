@@ -135,6 +135,56 @@ export async function resolveWindowsCommandShim(shim: string): Promise<string> {
   return resolvedTargets[0];
 }
 
+
+export async function resolvePosixCommandShim(shim: string): Promise<string> {
+  const contents = await fs.readFile(shim, 'utf8');
+  const lines = contents.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean);
+  const markerLines = lines.filter((line) => line.startsWith('# cmd-shim-target='));
+  const marker = markerLines[0]?.slice('# cmd-shim-target='.length);
+  if (lines[0] !== '#!/bin/sh' || markerLines.length !== 1 || lines.at(-1) !== markerLines[0] || !marker || !path.isAbsolute(marker)) {
+    throw new Error('The local Pi POSIX command shim is not a recognized pnpm-generated shim; custom wrappers are unsupported.');
+  }
+
+  const invocations: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith('exec ')) {
+      const invocation = /^exec\s+(?:"\$basedir(?:_win)?\/node(?:\.exe)?"|node(?:\.exe)?)\s+(.+?)\s+"\$@"$/i.exec(line);
+      const target = invocation && (/^"\$basedir(?:_win)?\/([^"]+)"$/.exec(invocation[1]) ?? /^"\$basedir(?:_win)?"\/'([^']+)'$/.exec(invocation[1]));
+      if (!target) throw new Error('The local Pi POSIX command shim contains an unsupported executable command; custom wrappers are unsupported.');
+      invocations.push(target[1]);
+      continue;
+    }
+
+    const allowed = line.startsWith('#') || line === ';;' || line === 'done' || line === 'esac' || line === 'else' || line === 'then' || line === 'fi' ||
+      /^link="\$0"$/.test(line) || /^hops=0$/.test(line) || /^hops=\$\(\(hops\+1\)\)$/.test(line) ||
+      /^while \[ -L "\$link" \] && \[ "\$hops" -lt \d+ \]; do$/.test(line) ||
+      /^target=\$\(readlink "\$link"\)$/.test(line) || /^case "\$target" in$/.test(line) ||
+      /^\/\*\) link="\$target" ;;$/.test(line) || /^\*\)\s+link="\$\(dirname "\$link"\)\/\$target" ;;$/.test(line) ||
+      /^basedir=\$\(dirname "\$\(echo "\$link" \| sed -e 's,\\\\,\/,g'\)"\)$/.test(line) ||
+      /^basedir_win="\$basedir"$/.test(line) || /^basedir_win=`cygpath -w "\$basedir"`$/.test(line) ||
+      /^basedir_win="\$\(wslpath -w "\$basedir" 2> \/dev\/null\)"$/.test(line) || /^exe="(?:"|\.exe")$/.test(line) || /^msys="(?:"|true")$/.test(line) ||
+      /^case `uname -a` in$/.test(line) || /^\*CYGWIN\*\|\*MINGW\*\|\*MSYS\*\)$/.test(line) || /^\*WSL2\*\)$/.test(line) ||
+      /^if command -v (?:cygpath|wslpath) > \/dev\/null 2>&1; then$/.test(line) ||
+      /^if \[ (?:-n "\$(?:exe|msys)"|-x "\$basedir\/node(?:\.exe)?"|\$\? -ne 0|-z "\$basedir_win") \](?: (?:&&|\|\|) \[ (?:-x "\$basedir\/node(?:\.exe)?"|-z "\$basedir_win") \])?; then$/.test(line) ||
+      /^elif \[ -x "\$basedir\/node(?:\.exe)?" \]; then$/.test(line) || /^elif command -v node > ?\/dev\/null 2>&1; then$/.test(line) ||
+      /^elif \[ -n "\$(?:msys|exe)" \] && command -v node(?:\.exe)? > ?\/dev\/null 2>&1; then$/.test(line) ||
+      /^basedir_win="\$basedir"$/.test(line) || /^\*\)$/.test(line);
+    if (!allowed) throw new Error('The local Pi POSIX command shim contains unsupported wrapper commands; custom wrappers are unsupported.');
+  }
+
+  if (invocations.length < 2 || !lines.includes('link="$0"') || !lines.some((line) => line.startsWith('while [ -L "$link" ]')) ||
+      !lines.includes('target=$(readlink "$link")') || !lines.some((line) => line.startsWith('basedir='))) {
+    throw new Error('The local Pi POSIX command shim is not a recognized pnpm-generated shim; custom wrappers are unsupported.');
+  }
+  const targetPath = path.resolve(marker);
+  const resolvedTargets = await Promise.all(invocations.map(async (relativeTarget) => {
+    const resolved = await fs.realpath(path.resolve(path.dirname(shim), relativeTarget));
+    if (resolved !== await fs.realpath(targetPath)) throw new Error('The local Pi POSIX command shim has conflicting executable targets; refusing to update it.');
+    return resolved;
+  }));
+  return resolvedTargets[0];
+}
+
 async function findPiExecutable(): Promise<LocatedExecutable> {
   const names = process.platform === 'win32' ? ['pi.cmd', 'pi.exe'] : ['pi'];
   for (const directory of (process.env.PATH ?? '').split(path.delimiter)) {
@@ -145,7 +195,10 @@ async function findPiExecutable(): Promise<LocatedExecutable> {
         const info = await fs.lstat(candidate);
         if (!info.isFile() && !info.isSymbolicLink()) continue;
         const launcher = await fs.realpath(candidate);
-        return { executable: process.platform === 'win32' && name.toLowerCase() === 'pi.cmd' ? await resolveWindowsCommandShim(launcher) : launcher, launcher };
+        const executable = process.platform === 'win32' && name.toLowerCase() === 'pi.cmd'
+          ? await resolveWindowsCommandShim(launcher)
+          : process.platform !== 'win32' && !info.isSymbolicLink() ? await resolvePosixCommandShim(candidate) : launcher;
+        return { executable, launcher };
       } catch (error: any) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
     }
   }
@@ -198,6 +251,27 @@ async function managerGlobalBin(manager: Manager): Promise<string | null> {
   try { return await fs.realpath(result.stdout.trim()); } catch { return null; }
 }
 
+
+async function managedPackageRoot(manager: Manager, root: string): Promise<string | null> {
+  const directPath = path.join(root, ...PACKAGE_NAME.split('/'));
+  try { return await fs.realpath(directPath); }
+  catch (error: any) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
+  if (manager !== 'pnpm') return null;
+
+  const result = await runCommand(manager, ['list', '--global', '--depth', '0', '--json']);
+  if (result.error || result.status !== 0) return null;
+  try {
+    const output = JSON.parse(result.stdout);
+    const entry = Array.isArray(output) ? output[0] : null;
+    const packagePath = entry?.dependencies?.[PACKAGE_NAME]?.path;
+    if (typeof packagePath !== 'string' || !path.isAbsolute(packagePath)) return null;
+    const absolutePath = path.resolve(packagePath);
+    const relative = path.relative(root, absolutePath);
+    if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+    return await fs.realpath(absolutePath);
+  } catch { return null; }
+}
+
 async function detectInstallation(): Promise<Installation> {
   const located = await findPiExecutable();
   const installed = await packageAtExecutable(located.executable);
@@ -205,9 +279,8 @@ async function detectInstallation(): Promise<Installation> {
   for (const manager of ['npm', 'pnpm'] as const) {
     const root = await globalRoot(manager);
     if (!root) continue;
-    const packagePath = path.join(root, ...PACKAGE_NAME.split('/'));
     try {
-      if (await fs.realpath(packagePath) !== installed.root) continue;
+      if (await managedPackageRoot(manager, root) !== installed.root) continue;
       if (process.platform === 'win32') {
         const bin = await managerGlobalBin(manager);
         if (!bin) continue;

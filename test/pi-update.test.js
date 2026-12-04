@@ -5,11 +5,35 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { resolveWindowsCommandShim } from '../dist/cli/commands/pi-update.js';
+import { resolvePosixCommandShim, resolveWindowsCommandShim } from '../dist/cli/commands/pi-update.js';
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const packageName = '@earendil-works/pi-coding-agent';
 
+
+
+function pnpmPosixShim(relativeTarget, absoluteTarget) {
+  return String.raw`#!/bin/sh
+# Resolve $0 through symlinks so basedir is the shim's real directory.
+link="$0"
+hops=0
+while [ -L "$link" ] && [ "$hops" -lt 40 ]; do
+hops=$((hops+1))
+target=$(readlink "$link")
+case "$target" in
+/*) link="$target" ;;
+*) link="$(dirname "$link")/$target" ;;
+esac
+done
+basedir=$(dirname "$(echo "$link" | sed -e 's,\\,/,g')")
+if [ -x "$basedir/node" ]; then
+exec "$basedir/node" "$basedir/${relativeTarget}" "$@"
+else
+exec node "$basedir/${relativeTarget}" "$@"
+fi
+# cmd-shim-target=${absoluteTarget}
+`;
+}
 async function fixture(t, { policy = 7, versions = ['1.2.0', '1.3.0'], managerBehavior = '', manager = 'npm' } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-sync-pi-update-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -17,8 +41,11 @@ async function fixture(t, { policy = 7, versions = ['1.2.0', '1.3.0'], managerBe
   const agentDir = path.join(root, 'agent');
   const prefix = path.join(root, 'npm-prefix');
   const isWindows = process.platform === 'win32';
-  const globalRoot = isWindows ? path.join(prefix, 'node_modules') : path.join(prefix, 'lib', 'node_modules');
-  const packageRoot = path.join(globalRoot, ...packageName.split('/'));
+  const nestedPnpmRoot = manager === 'pnpm' && !isWindows;
+  const globalRoot = isWindows ? path.join(prefix, 'node_modules') : nestedPnpmRoot ? path.join(prefix, 'global', 'v11') : path.join(prefix, 'lib', 'node_modules');
+  const packageRoot = nestedPnpmRoot
+    ? path.join(globalRoot, 'virtual-store', 'node_modules', ...packageName.split('/'))
+    : path.join(globalRoot, ...packageName.split('/'));
   const executableDir = isWindows ? prefix : path.join(prefix, 'bin');
   const fakeBin = path.join(root, 'fake-bin');
   const metadataPath = path.join(root, 'metadata.json');
@@ -45,6 +72,10 @@ async function fixture(t, { policy = 7, versions = ['1.2.0', '1.3.0'], managerBe
       '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')', `"%_prog%" "%dp0%\\${relativeBin}" %*`,
     ].join('\r\n') + '\r\n';
     await fs.writeFile(path.join(executableDir, 'pi.cmd'), shim);
+  } else if (manager === 'pnpm') {
+    const relativeBin = path.relative(executableDir, path.join(packageRoot, 'dist', 'cli.js')).split(path.sep).join('/');
+    const shim = pnpmPosixShim(relativeBin, path.join(packageRoot, 'dist', 'cli.js'));
+    await fs.writeFile(path.join(executableDir, 'pi'), shim, { mode: 0o755 });
   } else {
     await fs.symlink(path.join(packageRoot, 'dist', 'cli.js'), path.join(executableDir, 'pi'));
   }
@@ -62,12 +93,13 @@ const path = require('node:path');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.PI_MANAGER_LOG, args.join(' ') + '\\n');
 if (args[0] === 'root' && args[1] === '--global') { console.log(process.env.PI_GLOBAL_ROOT); process.exit(0); }
+if (args[0] === 'list' && args[1] === '--global' && args[2] === '--depth' && args[3] === '0' && args[4] === '--json') { console.log(JSON.stringify([{ dependencies: { [${JSON.stringify(packageName)}]: { path: process.env.PI_PACKAGE_PATH } } }])); process.exit(0); }
 if (args[0] === 'prefix' && args[1] === '--global') { console.log(process.env.PI_PREFIX); process.exit(0); }
 if (args[0] === 'bin' && args[1] === '--global') { console.log(process.env.PI_GLOBAL_BIN); process.exit(0); }
 if (args[0] !== process.env.PI_INSTALL_COMMAND || !args.includes('--global')) process.exit(3);
 const spec = args.at(-1);
 const version = spec.slice(spec.lastIndexOf('@') + 1);
-const pkg = path.join(process.env.PI_GLOBAL_ROOT, ...${JSON.stringify(packageName.split('/'))});
+const pkg = process.env.PI_PACKAGE_ROOT;
 const metadata = JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8'));
 ${managerBehavior}
 metadata.version = version; fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify(metadata));
@@ -110,6 +142,8 @@ globalThis.fetch = async (url, options) => {
     PATH: `${executableDir}${path.delimiter}${fakeBin}${path.delimiter}${process.env.PATH}`,
     PI_GLOBAL_ROOT: globalRoot,
     PI_PREFIX: prefix,
+    PI_PACKAGE_PATH: packageRoot,
+    PI_PACKAGE_ROOT: packageRoot,
     PI_GLOBAL_BIN: executableDir,
     PI_INSTALL_COMMAND: manager === 'npm' ? 'install' : 'add',
     PI_METADATA: metadataPath,
@@ -209,6 +243,25 @@ test('current npm and pnpm Windows shims resolve their declared package target a
   ));
   await assert.rejects(resolveWindowsCommandShim(shimPath), /unsupported wrapper commands/);
 });
+test('pnpm POSIX command shims resolve their declared package target and reject wrappers', async (t) => {
+  if (process.platform === 'win32') return;
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-sync-posix-shim-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const binDir = path.join(root, 'bin');
+  const target = path.join(root, 'global', 'node_modules', ...packageName.split('/'), 'dist', 'bundle', 'cli.js');
+  const shim = path.join(binDir, 'pi');
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.mkdir(binDir, { recursive: true });
+  await fs.writeFile(target, '');
+  const relativeTarget = path.relative(binDir, target).split(path.sep).join('/');
+  const contents = pnpmPosixShim(relativeTarget, target);
+  await fs.writeFile(shim, contents);
+  assert.equal(await resolvePosixCommandShim(shim), await fs.realpath(target));
+
+  await fs.writeFile(shim, contents.replace('# cmd-shim-target=', 'echo custom wrapper\n# cmd-shim-target='));
+  await assert.rejects(resolvePosixCommandShim(shim), /unsupported wrapper commands/);
+});
+
 
 test('pi-update previews newest mature stable Pi version read-only', async (t) => {
   const f = await fixture(t);
@@ -317,6 +370,9 @@ test('verifiable global pnpm installations use pnpm add with scripts disabled', 
   assert.equal(output.installationMethod, 'pnpm');
   assert.equal(output.installedVersion, '1.2.0');
   const calls = await managerCalls(f.log);
+  if (process.platform !== 'win32') {
+    assert.ok(calls.includes('list --global --depth 0 --json'), 'pnpm global package path is resolved from its nested virtual store');
+  }
   assert.ok(calls.some((call) => call.startsWith('add --global --ignore-scripts')));
   assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
 });
