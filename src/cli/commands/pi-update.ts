@@ -366,8 +366,14 @@ async function install(manager: Manager, version: string): Promise<void> {
   }
 }
 async function verifyInstallation(expected: Installation, version: string): Promise<void> {
+  // pnpm's content-addressed global store relocates the package directory on
+  // every install (the path embeds the version and a content hash that also
+  // varies across pnpm versions), so package-root identity is not a stable
+  // invariant. detectInstallation already proves the detected package is the
+  // official one and is owned by the expected manager's global root.
   const actual = await detectInstallation().catch(() => null);
-  if (!actual || actual.method !== expected.method || actual.packageRoot !== expected.packageRoot || (process.platform === 'win32' ? actual.launcher.toLowerCase() !== expected.launcher.toLowerCase() : actual.launcher !== expected.launcher) || actual.version !== version) {
+  if (!actual || actual.method !== expected.method || actual.version !== version ||
+      (process.platform === 'win32' ? actual.launcher.toLowerCase() !== expected.launcher.toLowerCase() : actual.launcher !== expected.launcher)) {
     throw new Error(`Pi installation verification failed; expected ${version} in the original ${expected.method} installation.`);
   }
 }
@@ -389,7 +395,7 @@ export async function runPiUpdate({ repo, agentDir, apply }: PiUpdateInput) {
     const currentPolicy = await repositoryPolicy(repo);
     if (currentPolicy !== minimumReleaseAgeDays) throw new Error('The setup repository release-age policy changed while preparing the update; no installation was performed. Run pi-sync pi-update again to preview.');
     const currentInstallation = await detectInstallation();
-    if (currentInstallation.version !== installation.version || currentInstallation.packageRoot !== installation.packageRoot || currentInstallation.method !== installation.method || (process.platform === 'win32' ? currentInstallation.launcher.toLowerCase() !== installation.launcher.toLowerCase() : currentInstallation.launcher !== installation.launcher)) {
+    if (currentInstallation.version !== installation.version || currentInstallation.method !== installation.method || (process.platform === 'win32' ? currentInstallation.launcher.toLowerCase() !== installation.launcher.toLowerCase() : currentInstallation.launcher !== installation.launcher)) {
       throw new Error('The local Pi installation changed while preparing the update; retry pi-sync pi-update.');
     }
     const currentCandidate = await findCandidate(currentInstallation.version, minimumReleaseAgeDays);

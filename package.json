@@ -1,6 +1,6 @@
 {
   "name": "@codedealer/pi-sync",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "A manifest-driven CLI for applying explicitly managed Pi resources.",
   "type": "module",
   "bin": {

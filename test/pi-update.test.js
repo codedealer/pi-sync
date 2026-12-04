@@ -43,16 +43,21 @@ async function fixture(t, { policy = 7, versions = ['1.2.0', '1.3.0'], managerBe
   const isWindows = process.platform === 'win32';
   const nestedPnpmRoot = manager === 'pnpm' && !isWindows;
   const globalRoot = isWindows ? path.join(prefix, 'node_modules') : nestedPnpmRoot ? path.join(prefix, 'global', 'v11') : path.join(prefix, 'lib', 'node_modules');
-  const packageRoot = nestedPnpmRoot
-    ? path.join(globalRoot, 'virtual-store', 'node_modules', ...packageName.split('/'))
-    : path.join(globalRoot, ...packageName.split('/'));
+  // pnpm's global store is content-addressed: every install creates a new
+  // store entry (version and generation in the path) and re-points a stable
+  // node_modules link, so the package root moves on every install — even for
+  // the same version.
+  const pnpmStore = nestedPnpmRoot ? path.join(globalRoot, 'store', 'v11', 'links', ...packageName.split('/')) : null;
+  const pnpmLink = nestedPnpmRoot ? path.join(globalRoot, 'node_modules', ...packageName.split('/')) : null;
+  const packageRoot = nestedPnpmRoot ? pnpmLink : path.join(globalRoot, ...packageName.split('/'));
   const executableDir = isWindows ? prefix : path.join(prefix, 'bin');
   const fakeBin = path.join(root, 'fake-bin');
   const metadataPath = path.join(root, 'metadata.json');
   const log = path.join(root, 'manager.log');
   await fs.mkdir(repo, { recursive: true });
   await fs.mkdir(agentDir, { recursive: true });
-  await fs.mkdir(path.join(packageRoot, 'dist'), { recursive: true });
+  const packageDir = nestedPnpmRoot ? path.join(pnpmStore, '1.0.0', 'gen0') : packageRoot;
+  await fs.mkdir(path.join(packageDir, 'dist'), { recursive: true });
   await fs.mkdir(executableDir, { recursive: true });
   await fs.mkdir(fakeBin, { recursive: true });
   const manifest = { schemaVersion: 1, resources: [], dependencies: [], ...(policy === undefined ? {} : { policy: { minimumReleaseAgeDays: policy } }) };
@@ -61,9 +66,13 @@ async function fixture(t, { policy = 7, versions = ['1.2.0', '1.3.0'], managerBe
   await fs.writeFile(path.join(repo, 'pi-sync.lock.json'), JSON.stringify(lock, null, 2) + '\n');
   const originalRepoFiles = await snapshotRepo(repo);
   const cliContents = '#!/usr/bin/env node\n';
-  await fs.writeFile(path.join(packageRoot, 'dist', 'cli.js'), cliContents, { mode: 0o755 });
+  await fs.writeFile(path.join(packageDir, 'dist', 'cli.js'), cliContents, { mode: 0o755 });
   const pkgJson = { name: packageName, version: '1.0.0', bin: { pi: 'dist/cli.js' } };
-  await fs.writeFile(path.join(packageRoot, 'package.json'), JSON.stringify(pkgJson));
+  await fs.writeFile(path.join(packageDir, 'package.json'), JSON.stringify(pkgJson));
+  if (nestedPnpmRoot) {
+    await fs.mkdir(path.dirname(pnpmLink), { recursive: true });
+    await fs.symlink(packageDir, pnpmLink);
+  }
   if (isWindows) {
     const relativeBin = path.relative(executableDir, path.join(packageRoot, 'dist', 'cli.js')).split(path.sep).join('\\');
     const shim = [
@@ -99,8 +108,24 @@ if (args[0] === 'bin' && args[1] === '--global') { console.log(process.env.PI_GL
 if (args[0] !== process.env.PI_INSTALL_COMMAND || !args.includes('--global')) process.exit(3);
 const spec = args.at(-1);
 const version = spec.slice(spec.lastIndexOf('@') + 1);
-const pkg = process.env.PI_PACKAGE_ROOT;
-const metadata = JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8'));
+let pkg;
+let metadata;
+if (process.env.PI_PNPM_STORE) {
+  // Model the content-addressed store: a new entry per install, link re-pointed.
+  const link = process.env.PI_PNPM_LINK;
+  const genFile = process.env.PI_MANAGER_LOG + '.gen';
+  const gen = Number(fs.existsSync(genFile) ? fs.readFileSync(genFile, 'utf8').trim() : '0') + 1;
+  fs.writeFileSync(genFile, String(gen));
+  pkg = path.join(process.env.PI_PNPM_STORE, version, 'gen' + gen);
+  fs.cpSync(fs.realpathSync(link), pkg, { recursive: true });
+  metadata = JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8'));
+  ${managerBehavior}
+  metadata.version = version; fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify(metadata));
+  fs.rmSync(link, { force: true }); fs.symlinkSync(pkg, link);
+  process.exit(0);
+}
+pkg = process.env.PI_PACKAGE_ROOT;
+metadata = JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8'));
 ${managerBehavior}
 metadata.version = version; fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify(metadata));
 process.exit(0);
@@ -144,6 +169,7 @@ globalThis.fetch = async (url, options) => {
     PI_PREFIX: prefix,
     PI_PACKAGE_PATH: packageRoot,
     PI_PACKAGE_ROOT: packageRoot,
+    ...(nestedPnpmRoot ? { PI_PNPM_STORE: pnpmStore, PI_PNPM_LINK: pnpmLink } : {}),
     PI_GLOBAL_BIN: executableDir,
     PI_INSTALL_COMMAND: manager === 'npm' ? 'install' : 'add',
     PI_METADATA: metadataPath,
@@ -364,6 +390,7 @@ test('a failed install attempts and verifies rollback without modifying the setu
 
 test('verifiable global pnpm installations use pnpm add with scripts disabled', async (t) => {
   const f = await fixture(t, { manager: 'pnpm' });
+  const before = process.platform === 'win32' ? undefined : await fs.realpath(f.packageRoot);
   const result = run(['pi-update', '--repo', f.repo, '--agent-dir', f.agentDir], f.env);
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const output = json(result);
@@ -372,8 +399,35 @@ test('verifiable global pnpm installations use pnpm add with scripts disabled', 
   const calls = await managerCalls(f.log);
   if (process.platform !== 'win32') {
     assert.ok(calls.includes('list --global --depth 0 --json'), 'pnpm global package path is resolved from its nested virtual store');
+    // The content-addressed store relocated the package; verification must
+    // still pass because ownership, launcher, method, and version are intact.
+    const after = await fs.realpath(f.packageRoot);
+    assert.notEqual(after, before, 'pnpm store entry moved on install');
+    assert.ok(after.includes(path.sep + '1.2.0' + path.sep), after);
+    assert.equal(await fs.readFile(path.join(f.packageRoot, 'package.json'), 'utf8').then((text) => JSON.parse(text).version), '1.2.0');
   }
   assert.ok(calls.some((call) => call.startsWith('add --global --ignore-scripts')));
+  assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
+});
+
+test('pnpm rollback verifies when the content-addressed store relocates the same version', async (t) => {
+  if (process.platform === 'win32') return;
+  // The first install attempt dies after creating its store entry but before
+  // re-pointing the link; the rollback then reinstalls the same version at a
+  // brand-new store path. Verification must treat the moved path as valid.
+  const behavior = `const marker = process.env.PI_MANAGER_LOG + '.first'; if (!fs.existsSync(marker)) { fs.writeFileSync(marker, '1'); process.exit(9); }`;
+  const f = await fixture(t, { manager: 'pnpm', managerBehavior: behavior });
+  const before = await fs.realpath(f.packageRoot);
+  const result = run(['pi-update', '--repo', f.repo, '--agent-dir', f.agentDir], f.env);
+  assert.notEqual(result.status, 0);
+  assert.match(json(result).error, /previous Pi version 1\.0\.0 was restored and verified/);
+  const after = await fs.realpath(f.packageRoot);
+  assert.notEqual(after, before, 'rollback installed the same version at a new store path');
+  assert.ok(after.includes(path.sep + '1.0.0' + path.sep), after);
+  assert.equal(await fs.readFile(path.join(f.packageRoot, 'package.json'), 'utf8').then((text) => JSON.parse(text).version), '1.0.0');
+  const calls = await managerCalls(f.log);
+  assert.ok(calls.some((call) => call.endsWith('@earendil-works/pi-coding-agent@1.2.0')));
+  assert.ok(calls.some((call) => call.endsWith('@earendil-works/pi-coding-agent@1.0.0')));
   assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
 });
 
