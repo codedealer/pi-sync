@@ -5,11 +5,12 @@ import { acquireLock } from '../local-state.js';
 import { runCommand } from '../process.js';
 
 const PACKAGE_NAME = '@earendil-works/pi-coding-agent';
+const LAUNCHER_NAMES = process.platform === 'win32' ? ['pi.cmd', 'pi'] : ['pi'];
 const REGISTRY_URL = `https://registry.npmjs.org/${PACKAGE_NAME}`;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 type Manager = 'npm' | 'pnpm';
-interface Installation { method: Manager; packageRoot: string; version: string; executable: string; launcher: string; }
+interface Installation { method: Manager; packageRoot: string; version: string; launcher: string; }
 interface VersionParts { major: bigint; minor: bigint; patch: bigint; prerelease: string[]; }
 export interface PiUpdateInput { repo: string; agentDir: string; apply: boolean; }
 export interface PiCandidate { version: string; publishedAt: string; ageDays: number; }
@@ -40,202 +41,49 @@ function compareVersions(left: string, right: string): number {
   return 0;
 }
 
-interface LocatedExecutable { executable: string; launcher: string; }
-
-export async function resolveWindowsCommandShim(shim: string): Promise<string> {
-  const contents = await fs.readFile(shim, 'utf8');
-  const lines = contents.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean);
-  const normalized = lines.map((line) => line.toLowerCase());
-  const npmPreamble = [
-    '@echo off', 'goto start', ':find_dp0', 'set dp0=%~dp0', 'exit /b', ':start', 'setlocal', 'call :find_dp0',
-    'if exist "%dp0%\\node.exe" (', 'set "_prog=%dp0%\\node.exe"', ') else (', 'set "_prog=node"',
-    'set pathext=%pathext:;.js;=;%', ')',
-  ];
-  const npmInvocation = /^(?:endlocal\s*&\s*goto\s+#_undefined_#\s+2>nul\s*\|\|\s*title\s+%comspec%\s*&\s*)?"%_prog%"\s+"([^"]+)"\s+%\*$/i;
-  let targets: string[] = [];
-  const npmTarget = npmPreamble.length === lines.length - 1 && npmPreamble.every((line, index) => normalized[index] === line)
-    ? npmInvocation.exec(lines.at(-1) ?? '')?.[1]
-    : undefined;
-  if (npmTarget) {
-    targets = [npmTarget];
-  } else {
-    // NODE_PATH-enriched pnpm wrappers are intentionally rejected until their generated shape is explicitly verified.
-    let directNodeExe = false;
-    let directNode = false;
-    let contextDispatcher = false;
-    let hasLocalScope = false;
-    let nodeConditional = false;
-    let hasElse = false;
-    let hasPathextSetup = false;
-    let hasBypassGuard = false;
-    let hasShimGuard = false;
-    let hasFallbackLabel = false;
-    let hasExit = false;
-    const pnpmInvocationPatterns = [
-      { kind: 'nodeExe', pattern: /^@?"%~dp0\\node\.exe"\s+"([^"]+)"\s+%\*$/i },
-      { kind: 'node', pattern: /^@?node\s+"([^"]+)"\s+%\*$/i },
-      { kind: 'context', pattern: /^@?"%~dp0\\\.pnpm-shim-v1\.exe"\s+--shim\s+"pi"\s+"%~f0"\s+"([^"]+)"\s+--\s+%\*$/i },
-    ];
-    for (const line of lines) {
-      let matched = false;
-      for (const { kind, pattern } of pnpmInvocationPatterns) {
-        const match = pattern.exec(line);
-        if (!match) continue;
-        targets.push(match[1]);
-        if (kind === 'nodeExe') directNodeExe = true;
-        else if (kind === 'node') directNode = true;
-        else contextDispatcher = true;
-        matched = true;
-        break;
-      }
-      if (matched) continue;
-      const safeLine = line.toLowerCase().replace(/^@/, '');
-      if (safeLine === 'setlocal') {
-        hasLocalScope = true;
-        continue;
-      }
-      if (safeLine === 'endlocal' || safeLine === ')' || safeLine === ') else (' || safeLine === 'exit /b' ||
-          safeLine === ':pnpm_shim_fallback' || safeLine === 'set pathext=%pathext:;.js;=;%') {
-        if (safeLine === ') else (') hasElse = true;
-        if (safeLine === 'exit /b') hasExit = true;
-        if (safeLine === ':pnpm_shim_fallback') hasFallbackLabel = true;
-        if (safeLine === 'set pathext=%pathext:;.js;=;%') hasPathextSetup = true;
-        continue;
-      }
-      if (safeLine === 'if defined pnpm_shim_bypass goto :pnpm_shim_fallback') {
-        hasBypassGuard = true;
-        continue;
-      }
-      if (/^if not exist "%~dp0\\\.pnpm-shim-v1\.exe" goto :pnpm_shim_fallback$/i.test(safeLine)) {
-        hasShimGuard = true;
-        continue;
-      }
-      if (/^if exist "%~dp0\\(?:node\.exe|\.pnpm-shim-v1\.exe)" \($/i.test(safeLine)) {
-        if (safeLine.startsWith('if exist "%~dp0\\node.exe"')) nodeConditional = true;
-        continue;
-      }
-      throw new Error('The local Pi Windows command shim contains unsupported wrapper commands; refusing to update it.');
-    }
-    const hasDirectNodeFallback = directNodeExe && directNode && nodeConditional && hasElse && hasPathextSetup;
-    const hasContextAwareGlobalShim = contextDispatcher && hasLocalScope && hasBypassGuard && hasShimGuard && hasExit && hasFallbackLabel && hasDirectNodeFallback;
-    if (!targets.length || !(hasLocalScope && hasDirectNodeFallback) || (contextDispatcher && !hasContextAwareGlobalShim)) {
-      throw new Error('The local Pi Windows command shim is not a recognized npm/pnpm-generated shim; custom wrappers are unsupported.');
-    }
-  }
-
-  const resolveTarget = async (target: string) => {
-    if (!/^(?:%~dp0|%dp0%)[\\/]/i.test(target)) throw new Error('The local Pi Windows command shim target is not relative to its generated global bin directory.');
-    const relativeTarget = target.replace(/^(?:%~dp0|%dp0%)[\\/]/i, '').replace(/[\\/]/g, path.sep);
-    return await fs.realpath(path.resolve(path.dirname(shim), relativeTarget));
-  };
-  const resolvedTargets = await Promise.all(targets.map(resolveTarget));
-  if (resolvedTargets.some((target) => target.toLowerCase() !== resolvedTargets[0].toLowerCase())) {
-    throw new Error('The local Pi Windows command shim has conflicting executable targets; refusing to update it.');
-  }
-  return resolvedTargets[0];
-}
-
-
-export async function resolvePosixCommandShim(shim: string): Promise<string> {
-  const contents = await fs.readFile(shim, 'utf8');
-  const lines = contents.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean);
-  const markerLines = lines.filter((line) => line.startsWith('# cmd-shim-target='));
-  const marker = markerLines[0]?.slice('# cmd-shim-target='.length);
-  if (lines[0] !== '#!/bin/sh' || markerLines.length !== 1 || lines.at(-1) !== markerLines[0] || !marker || !path.isAbsolute(marker)) {
-    throw new Error('The local Pi POSIX command shim is not a recognized pnpm-generated shim; custom wrappers are unsupported.');
-  }
-
-  const invocations: string[] = [];
-  for (const line of lines) {
-    if (line.startsWith('exec ')) {
-      const invocation = /^exec\s+(?:"\$basedir(?:_win)?\/node(?:\.exe)?"|node(?:\.exe)?)\s+(.+?)\s+"\$@"$/i.exec(line);
-      const target = invocation && (/^"\$basedir(?:_win)?\/([^"]+)"$/.exec(invocation[1]) ?? /^"\$basedir(?:_win)?"\/'([^']+)'$/.exec(invocation[1]));
-      if (!target) throw new Error('The local Pi POSIX command shim contains an unsupported executable command; custom wrappers are unsupported.');
-      invocations.push(target[1]);
-      continue;
-    }
-
-    const allowed = line.startsWith('#') || line === ';;' || line === 'done' || line === 'esac' || line === 'else' || line === 'then' || line === 'fi' ||
-      /^link="\$0"$/.test(line) || /^hops=0$/.test(line) || /^hops=\$\(\(hops\+1\)\)$/.test(line) ||
-      /^while \[ -L "\$link" \] && \[ "\$hops" -lt \d+ \]; do$/.test(line) ||
-      /^target=\$\(readlink "\$link"\)$/.test(line) || /^case "\$target" in$/.test(line) ||
-      /^\/\*\) link="\$target" ;;$/.test(line) || /^\*\)\s+link="\$\(dirname "\$link"\)\/\$target" ;;$/.test(line) ||
-      /^basedir=\$\(dirname "\$\(echo "\$link" \| sed -e 's,\\\\,\/,g'\)"\)$/.test(line) ||
-      /^basedir_win="\$basedir"$/.test(line) || /^basedir_win=`cygpath -w "\$basedir"`$/.test(line) ||
-      /^basedir_win="\$\(wslpath -w "\$basedir" 2> \/dev\/null\)"$/.test(line) || /^exe="(?:"|\.exe")$/.test(line) || /^msys="(?:"|true")$/.test(line) ||
-      /^case `uname -a` in$/.test(line) || /^\*CYGWIN\*\|\*MINGW\*\|\*MSYS\*\)$/.test(line) || /^\*WSL2\*\)$/.test(line) ||
-      /^if command -v (?:cygpath|wslpath) > \/dev\/null 2>&1; then$/.test(line) ||
-      /^if \[ (?:-n "\$(?:exe|msys)"|-x "\$basedir\/node(?:\.exe)?"|\$\? -ne 0|-z "\$basedir_win") \](?: (?:&&|\|\|) \[ (?:-x "\$basedir\/node(?:\.exe)?"|-z "\$basedir_win") \])?; then$/.test(line) ||
-      /^elif \[ -x "\$basedir\/node(?:\.exe)?" \]; then$/.test(line) || /^elif command -v node > ?\/dev\/null 2>&1; then$/.test(line) ||
-      /^elif \[ -n "\$(?:msys|exe)" \] && command -v node(?:\.exe)? > ?\/dev\/null 2>&1; then$/.test(line) ||
-      /^basedir_win="\$basedir"$/.test(line) || /^\*\)$/.test(line);
-    if (!allowed) throw new Error('The local Pi POSIX command shim contains unsupported wrapper commands; custom wrappers are unsupported.');
-  }
-
-  if (invocations.length < 2 || !lines.includes('link="$0"') || !lines.some((line) => line.startsWith('while [ -L "$link" ]')) ||
-      !lines.includes('target=$(readlink "$link")') || !lines.some((line) => line.startsWith('basedir='))) {
-    throw new Error('The local Pi POSIX command shim is not a recognized pnpm-generated shim; custom wrappers are unsupported.');
-  }
-  const targetPath = path.resolve(marker);
-  const resolvedTargets = await Promise.all(invocations.map(async (relativeTarget) => {
-    const resolved = await fs.realpath(path.resolve(path.dirname(shim), relativeTarget));
-    if (resolved !== await fs.realpath(targetPath)) throw new Error('The local Pi POSIX command shim has conflicting executable targets; refusing to update it.');
-    return resolved;
-  }));
-  return resolvedTargets[0];
-}
-
-async function findPiExecutable(): Promise<LocatedExecutable> {
-  const names = process.platform === 'win32' ? ['pi.cmd', 'pi.exe'] : ['pi'];
+// Detection is by package-manager identity, never by launcher syntax. The
+// managers change how they generate command shims between releases (pnpm has
+// done it at least twice); re-parsing that syntax here would break every time.
+// Instead we verify the only stable facts:
+//   - the `pi` file first on PATH is byte-for-byte the file the manager
+//     itself places in its global bin directory, and
+//   - the manager reports a global package at a path under its global root,
+//     whose manifest is the official package with a valid version and bin.
+// The version is read from the manager-reported path, so a content-addressed
+// store that relocates the package on install needs no special handling.
+async function findPiLauncher(): Promise<string> {
   for (const directory of (process.env.PATH ?? '').split(path.delimiter)) {
     if (!directory) continue;
-    for (const name of names) {
+    for (const name of LAUNCHER_NAMES) {
       const candidate = path.join(directory, name);
       try {
         const info = await fs.lstat(candidate);
         if (!info.isFile() && !info.isSymbolicLink()) continue;
-        const launcher = await fs.realpath(candidate);
-        const executable = process.platform === 'win32' && name.toLowerCase() === 'pi.cmd'
-          ? await resolveWindowsCommandShim(launcher)
-          : process.platform !== 'win32' && !info.isSymbolicLink() ? await resolvePosixCommandShim(candidate) : launcher;
-        return { executable, launcher };
+        return await fs.realpath(candidate);
       } catch (error: any) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
     }
   }
-  throw new Error('Could not locate the local Pi executable or command shim on PATH; only verifiable global npm or pnpm installations are supported.');
-}
-function declaredPiBin(pkg: any): string {
-  const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.pi;
-  if (typeof bin !== 'string' || !bin || path.isAbsolute(bin)) throw new Error('The installed Pi package does not declare a verifiable "pi" executable.');
-  return bin;
+  throw new Error('Could not locate the local Pi executable on PATH; only verifiable global npm or pnpm installations are supported.');
 }
 
-async function packageAtExecutable(executable: string): Promise<{ root: string; version: string }> {
-  let directory = path.dirname(executable);
-  while (true) {
-    const manifestPath = path.join(directory, 'package.json');
-    try {
-      const pkg = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
-      if (pkg.name === PACKAGE_NAME) {
-        const version = pkg.version;
-        if (!parseVersion(version)) throw new Error('The installed Pi package has an invalid version; refusing to update it.');
-        const declaredPath = path.resolve(directory, declaredPiBin(pkg));
-        const relativeBin = path.relative(directory, declaredPath);
-        if (!relativeBin || relativeBin === '..' || relativeBin.startsWith(`..${path.sep}`) || path.isAbsolute(relativeBin)) {
-          throw new Error('The installed Pi package declares an executable outside its package root; refusing to update it.');
-        }
-        const declared = await fs.realpath(declaredPath);
-        if (declared !== executable) throw new Error('The Pi executable does not match the official package bin metadata; refusing to update an ambiguous installation.');
-        return { root: await fs.realpath(directory), version };
-      }
-    } catch (error: any) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    const parent = path.dirname(directory);
-    if (parent === directory) break;
-    directory = parent;
-  }
-  throw new Error('The Pi executable is not backed by the official @earendil-works/pi-coding-agent package; unsupported or custom-wrapper installations cannot be updated.');
+// Reads the official package manifest at a manager-reported package root.
+// Returns the version, or null when the path does not hold a usable official
+// package. Anomalies count as "not managed here" rather than hard errors, so
+// detection degrades to the not-managed message instead of new error paths.
+async function officialPackage(packageRoot: string): Promise<string | null> {
+  let manifest: any;
+  try { manifest = JSON.parse(await fs.readFile(path.join(packageRoot, 'package.json'), 'utf8')); }
+  catch (error: any) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; return null; }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || manifest.name !== PACKAGE_NAME) return null;
+  const version = manifest.version;
+  if (!parseVersion(version)) return null;
+  const bin = typeof manifest.bin === 'string' ? manifest.bin : manifest.bin?.pi;
+  if (typeof bin !== 'string' || !bin || path.isAbsolute(bin)) return null;
+  const declared = path.resolve(packageRoot, bin);
+  const relativeBin = path.relative(packageRoot, declared);
+  if (!relativeBin || relativeBin === '..' || relativeBin.startsWith(`..${path.sep}`) || path.isAbsolute(relativeBin)) return null;
+  await fs.realpath(declared).catch((error: any) => { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; });
+  return version;
 }
 
 async function globalRoot(manager: Manager): Promise<string | null> {
@@ -248,7 +96,9 @@ async function managerGlobalBin(manager: Manager): Promise<string | null> {
   const args = manager === 'npm' ? ['prefix', '--global'] : ['bin', '--global'];
   const result = await runCommand(manager, args);
   if (result.error || result.status !== 0 || !result.stdout.trim()) return null;
-  try { return await fs.realpath(result.stdout.trim()); } catch { return null; }
+  // npm's global bin is prefix/bin on POSIX but the prefix itself on Windows.
+  const directory = manager === 'npm' && process.platform !== 'win32' ? path.join(result.stdout.trim(), 'bin') : result.stdout.trim();
+  try { return await fs.realpath(directory); } catch { return null; }
 }
 
 
@@ -273,28 +123,33 @@ async function managedPackageRoot(manager: Manager, root: string): Promise<strin
 }
 
 async function detectInstallation(): Promise<Installation> {
-  const located = await findPiExecutable();
-  const installed = await packageAtExecutable(located.executable);
-  const matches: Manager[] = [];
+  const launcher = await findPiLauncher();
+  const matches: Installation[] = [];
   for (const manager of ['npm', 'pnpm'] as const) {
     const root = await globalRoot(manager);
-    if (!root) continue;
-    try {
-      if (await managedPackageRoot(manager, root) !== installed.root) continue;
-      if (process.platform === 'win32') {
-        const bin = await managerGlobalBin(manager);
-        if (!bin) continue;
-        let expectedShim: string;
-        try { expectedShim = await fs.realpath(path.join(bin, 'pi.cmd')); } catch { continue; }
-        if (expectedShim.toLowerCase() !== located.launcher.toLowerCase()) continue;
-      }
-      matches.push(manager);
-    } catch (error: any) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
+    const bin = await managerGlobalBin(manager);
+    if (!root || !bin) continue;
+    let managerLauncher: string | null = null;
+    for (const name of LAUNCHER_NAMES) {
+      const candidate = path.join(bin, name);
+      try { managerLauncher = await fs.realpath(candidate); break; }
+      catch (error: any) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
+    }
+    if (!managerLauncher) continue;
+    if (process.platform === 'win32' ? managerLauncher.toLowerCase() !== launcher.toLowerCase() : managerLauncher !== launcher) continue;
+    const packageRoot = await managedPackageRoot(manager, root);
+    if (!packageRoot) continue;
+    const version = await officialPackage(packageRoot);
+    if (!version) continue;
+    matches.push({ method: manager, packageRoot, version, launcher });
   }
-  if (matches.length !== 1) {
-    throw new Error(matches.length ? 'The Pi installation matches multiple global package managers; refusing an ambiguous update.' : 'The Pi installation is not verifiably managed by global npm or pnpm. Install Pi globally with npm or pnpm before using pi-sync pi-update.');
+  if (matches.length === 0) {
+    throw new Error('The Pi installation is not verifiably managed by global npm or pnpm. Install Pi globally with npm or pnpm before using pi-sync pi-update.');
   }
-  return { method: matches[0], packageRoot: installed.root, version: installed.version, executable: located.executable, launcher: located.launcher };
+  if (matches.length > 1) {
+    throw new Error('The Pi installation matches multiple global package managers; refusing an ambiguous update.');
+  }
+  return matches[0];
 }
 
 async function repositoryPolicy(repo: string): Promise<number> {

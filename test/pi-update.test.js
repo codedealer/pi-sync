@@ -5,35 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { resolvePosixCommandShim, resolveWindowsCommandShim } from '../dist/cli/commands/pi-update.js';
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const packageName = '@earendil-works/pi-coding-agent';
 
 
 
-function pnpmPosixShim(relativeTarget, absoluteTarget) {
-  return String.raw`#!/bin/sh
-# Resolve $0 through symlinks so basedir is the shim's real directory.
-link="$0"
-hops=0
-while [ -L "$link" ] && [ "$hops" -lt 40 ]; do
-hops=$((hops+1))
-target=$(readlink "$link")
-case "$target" in
-/*) link="$target" ;;
-*) link="$(dirname "$link")/$target" ;;
-esac
-done
-basedir=$(dirname "$(echo "$link" | sed -e 's,\\,/,g')")
-if [ -x "$basedir/node" ]; then
-exec "$basedir/node" "$basedir/${relativeTarget}" "$@"
-else
-exec node "$basedir/${relativeTarget}" "$@"
-fi
-# cmd-shim-target=${absoluteTarget}
-`;
-}
+
 async function fixture(t, { policy = 7, versions = ['1.2.0', '1.3.0'], managerBehavior = '', manager = 'npm' } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-sync-pi-update-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -82,9 +60,9 @@ async function fixture(t, { policy = 7, versions = ['1.2.0', '1.3.0'], managerBe
     ].join('\r\n') + '\r\n';
     await fs.writeFile(path.join(executableDir, 'pi.cmd'), shim);
   } else if (manager === 'pnpm') {
-    const relativeBin = path.relative(executableDir, path.join(packageRoot, 'dist', 'cli.js')).split(path.sep).join('/');
-    const shim = pnpmPosixShim(relativeBin, path.join(packageRoot, 'dist', 'cli.js'));
-    await fs.writeFile(path.join(executableDir, 'pi'), shim, { mode: 0o755 });
+    // pnpm's launcher is a generated script; its content is irrelevant to
+    // manager-identity detection, so the fixture writes a plain script.
+    await fs.writeFile(path.join(executableDir, 'pi'), '#!/bin/sh\n', { mode: 0o755 });
   } else {
     await fs.symlink(path.join(packageRoot, 'dist', 'cli.js'), path.join(executableDir, 'pi'));
   }
@@ -225,68 +203,6 @@ async function managerCalls(log) {
   return (await fs.readFile(log, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean);
 }
 
-test('current npm and pnpm Windows shims resolve their declared package target and reject wrappers', async (t) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-sync-win-shim-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const binDir = path.join(root, 'bin');
-  const packageBin = path.join(root, 'node_modules', ...packageName.split('/'), 'dist', 'cli.js');
-  const shimPath = path.join(binDir, 'pi.cmd');
-  await fs.mkdir(path.dirname(packageBin), { recursive: true });
-  await fs.mkdir(binDir, { recursive: true });
-  await fs.writeFile(packageBin, '');
-  const relativeTarget = path.relative(binDir, packageBin).split(path.sep).join('\\');
-  const npmShim = [
-    '@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0', '',
-    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"',
-    '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')', '', `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${relativeTarget}" %*`,
-  ].join('\r\n') + '\r\n';
-  const pnpmDirectShim = [
-    '@SETLOCAL', '@IF EXIST "%~dp0\\node.exe" (', `  "%~dp0\\node.exe"  "%~dp0\\${relativeTarget}" %*`,
-    ') ELSE (', '  @SET PATHEXT=%PATHEXT:;.JS;=;%', `  node  "%~dp0\\${relativeTarget}" %*`, ')',
-  ].join('\r\n') + '\r\n';
-  const pnpmContextShim = [
-    '@SETLOCAL', '@IF DEFINED PNPM_SHIM_BYPASS GOTO :pnpm_shim_fallback',
-    '@IF NOT EXIST "%~dp0\\.pnpm-shim-v1.exe" GOTO :pnpm_shim_fallback',
-    `@"%~dp0\\.pnpm-shim-v1.exe" --shim "pi" "%~f0" "%~dp0\\${relativeTarget}" -- %*`, '@EXIT /B',
-    ':pnpm_shim_fallback', '@IF EXIST "%~dp0\\node.exe" (', `  "%~dp0\\node.exe"  "%~dp0\\${relativeTarget}" %*`,
-    ') ELSE (', '  @SET PATHEXT=%PATHEXT:;.JS;=;%', `  node  "%~dp0\\${relativeTarget}" %*`, ')',
-  ].join('\r\n') + '\r\n';
-
-  for (const [label, text] of [['npm 11 cmd-shim', npmShim], ['pnpm direct shim', pnpmDirectShim], ['pnpm context shim', pnpmContextShim]]) {
-    await fs.writeFile(shimPath, text);
-    try {
-      assert.equal(await resolveWindowsCommandShim(shimPath), await fs.realpath(packageBin), label);
-    } catch (error) {
-      error.message = `${label}: ${error.message}`;
-      throw error;
-    }
-  }
-  await fs.appendFile(shimPath, 'echo custom wrapper\r\n');
-  await assert.rejects(resolveWindowsCommandShim(shimPath), /unsupported wrapper|custom wrappers are unsupported/);
-  await fs.writeFile(shimPath, pnpmDirectShim.replace(
-    '@IF EXIST "%~dp0\\node.exe" (',
-    '@SET NODE_PATH=%NODE_PATH%;%~dp0\\node_modules\\x\r\n@IF EXIST "%~dp0\\node.exe" (',
-  ));
-  await assert.rejects(resolveWindowsCommandShim(shimPath), /unsupported wrapper commands/);
-});
-test('pnpm POSIX command shims resolve their declared package target and reject wrappers', async (t) => {
-  if (process.platform === 'win32') return;
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-sync-posix-shim-'));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const binDir = path.join(root, 'bin');
-  const target = path.join(root, 'global', 'node_modules', ...packageName.split('/'), 'dist', 'bundle', 'cli.js');
-  const shim = path.join(binDir, 'pi');
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.mkdir(binDir, { recursive: true });
-  await fs.writeFile(target, '');
-  const relativeTarget = path.relative(binDir, target).split(path.sep).join('/');
-  const contents = pnpmPosixShim(relativeTarget, target);
-  await fs.writeFile(shim, contents);
-  assert.equal(await resolvePosixCommandShim(shim), await fs.realpath(target));
-
-  await fs.writeFile(shim, contents.replace('# cmd-shim-target=', 'echo custom wrapper\n# cmd-shim-target='));
-  await assert.rejects(resolvePosixCommandShim(shim), /unsupported wrapper commands/);
-});
 
 
 test('pi-update previews newest mature stable Pi version read-only', async (t) => {
@@ -306,7 +222,7 @@ test('pi-update previews newest mature stable Pi version read-only', async (t) =
   assert.ok(output.candidate.ageDays > 8.9 && output.candidate.ageDays < 9.1, `ageDays ${output.candidate.ageDays} should be approximately 9`);
   assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
   assert.equal(await fs.readFile(path.join(f.packageRoot, 'package.json'), 'utf8').then((text) => JSON.parse(text).version), '1.0.0');
-  assert.deepEqual(await managerCalls(f.log), (process.platform === 'win32' ? ['root --global', 'prefix --global'] : ['root --global']));
+  assert.deepEqual(await managerCalls(f.log), ['root --global', 'prefix --global']);
 });
 
 test('pi-update installs the exact rechecked version with scripts disabled', async (t) => {
@@ -345,7 +261,7 @@ test('missing or malformed publication timestamps stop discovery closed', async 
   const result = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], f.env);
   assert.notEqual(result.status, 0);
   assert.match(json(result).error, /timestamp.*stopped closed/i);
-  assert.deepEqual(await managerCalls(f.log), (process.platform === 'win32' ? ['root --global', 'prefix --global'] : ['root --global']));
+  assert.deepEqual(await managerCalls(f.log), ['root --global', 'prefix --global']);
   assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
 });
 
@@ -431,15 +347,15 @@ test('pnpm rollback verifies when the content-addressed store relocates the same
   assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
 });
 
-test('unsupported wrapper installations and invalid repository age policies fail closed', async (t) => {
+test('a pi launcher not provided by a package manager and invalid repository age policies fail closed', async (t) => {
   const f = await fixture(t);
-  const binDir = process.platform === 'win32' ? path.join(f.root, 'npm-prefix') : path.join(f.root, 'npm-prefix', 'bin');
-  const launcher = path.join(binDir, process.platform === 'win32' ? 'pi.cmd' : 'pi');
-  await fs.unlink(launcher);
-  await fs.writeFile(launcher, process.platform === 'win32' ? '@ECHO off\r\necho custom wrapper\r\n' : '#!/usr/bin/env node\n', { mode: 0o755 });
-  const unsupported = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], f.env);
+  const rogueDir = path.join(f.root, 'rogue-bin');
+  await fs.mkdir(rogueDir);
+  const rogueName = process.platform === 'win32' ? 'pi.cmd' : 'pi';
+  await fs.writeFile(path.join(rogueDir, rogueName), process.platform === 'win32' ? '@ECHO off\r\necho rogue\r\n' : '#!/bin/sh\necho rogue\n', { mode: 0o755 });
+  const unsupported = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], { ...f.env, PATH: `${rogueDir}${path.delimiter}${f.env.PATH}` });
   assert.notEqual(unsupported.status, 0);
-  assert.match(json(unsupported).error, /unsupported|custom-wrapper/i);
+  assert.match(json(unsupported).error, /not verifiably managed by global npm or pnpm/);
 
   const f2 = await fixture(t);
   const manifestPath = path.join(f2.repo, 'pi-sync.json');
