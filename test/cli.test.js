@@ -410,6 +410,7 @@ test('public npm package allowlist includes the CLI, skill, and extension but ex
   assert.ok(files.includes('dist/cli/reconciliation.js'));
   assert.ok(files.includes('dist/cli/commands/inspect.js'));
   assert.ok(files.includes('dist/cli/commands/pi-update.js'));
+  assert.ok(files.includes('dist/cli/commands/policy.js'));
   assert.ok(files.includes('dist/cli/local-state.js'));
   assert.ok(files.includes('dist/cli/resource-operations.js'));
   assert.ok(files.includes('dist/cli/commands/apply.js'));
@@ -422,6 +423,7 @@ test('public npm package allowlist includes the CLI, skill, and extension but ex
   assert.ok(files.includes('src/cli/arguments.ts'));
   assert.ok(files.includes('src/cli/commands/inspect.ts'));
   assert.ok(files.includes('src/cli/commands/pi-update.ts'));
+  assert.ok(files.includes('src/cli/commands/policy.ts'));
   assert.ok(files.includes('src/cli/local-state.ts'));
   assert.ok(files.includes('src/cli/process.ts'));
   assert.ok(files.includes('src/cli/resource-operations.ts'));
@@ -436,7 +438,7 @@ test('public npm package allowlist includes the CLI, skill, and extension but ex
   assert.ok(files.includes('resources/extensions/pi-sync/status.js'));
   assert.ok(files.includes('resources/extensions/pi-sync/process.js'));
   assert.ok(!files.some((item) => /^(?:test(?:\/|$)|test-support(?:\/|$)|\.scratch(?:\/|$)|resources\/skills\/(?!pi-sync\/))/.test(item)));
-  assert.deepEqual(files.sort(), ['LICENSE', 'README.md', 'dist/cli.js', 'dist/cli/arguments.js', 'dist/cli/commands/apply.js', 'dist/cli/commands/bootstrap.js', 'dist/cli/commands/inspect.js', 'dist/cli/commands/pi-update.js', 'dist/cli/commands/pull.js', 'dist/cli/commands/push.js', 'dist/cli/commands/resources.js', 'dist/cli/commands/sync.js', 'dist/cli/commands/update.js', 'dist/cli/local-state.js', 'dist/cli/manifest.js', 'dist/cli/process.js', 'dist/cli/reconciliation.js', 'dist/cli/resource-operations.js', 'dist/packages.js', 'dist/prerequisites.js', 'package.json', 'resources/extensions/pi-sync/README.md', 'resources/extensions/pi-sync/guard.ts', 'resources/extensions/pi-sync/index.ts', 'resources/extensions/pi-sync/process.js', 'resources/extensions/pi-sync/status.js', 'resources/skills/pi-sync/SKILL.md', 'src/cli.ts', 'src/cli/README.md', 'src/cli/arguments.ts', 'src/cli/commands/apply.ts', 'src/cli/commands/bootstrap.ts', 'src/cli/commands/inspect.ts', 'src/cli/commands/pi-update.ts', 'src/cli/commands/pull.ts', 'src/cli/commands/push.ts', 'src/cli/commands/resources.ts', 'src/cli/commands/sync.ts', 'src/cli/commands/update.ts', 'src/cli/local-state.ts', 'src/cli/manifest.ts', 'src/cli/process.ts', 'src/cli/reconciliation.ts', 'src/cli/resource-operations.ts', 'src/packages.ts', 'src/prerequisites.ts']);
+  assert.deepEqual(files.sort(), ['LICENSE', 'README.md', 'dist/cli.js', 'dist/cli/arguments.js', 'dist/cli/commands/apply.js', 'dist/cli/commands/bootstrap.js', 'dist/cli/commands/inspect.js', 'dist/cli/commands/pi-update.js', 'dist/cli/commands/policy.js', 'dist/cli/commands/pull.js', 'dist/cli/commands/push.js', 'dist/cli/commands/resources.js', 'dist/cli/commands/sync.js', 'dist/cli/commands/update.js', 'dist/cli/local-state.js', 'dist/cli/manifest.js', 'dist/cli/process.js', 'dist/cli/reconciliation.js', 'dist/cli/resource-operations.js', 'dist/packages.js', 'dist/prerequisites.js', 'package.json', 'resources/extensions/pi-sync/README.md', 'resources/extensions/pi-sync/guard.ts', 'resources/extensions/pi-sync/index.ts', 'resources/extensions/pi-sync/process.js', 'resources/extensions/pi-sync/status.js', 'resources/skills/pi-sync/SKILL.md', 'src/cli.ts', 'src/cli/README.md', 'src/cli/arguments.ts', 'src/cli/commands/apply.ts', 'src/cli/commands/bootstrap.ts', 'src/cli/commands/inspect.ts', 'src/cli/commands/pi-update.ts', 'src/cli/commands/policy.ts', 'src/cli/commands/pull.ts', 'src/cli/commands/push.ts', 'src/cli/commands/resources.ts', 'src/cli/commands/sync.ts', 'src/cli/commands/update.ts', 'src/cli/local-state.ts', 'src/cli/manifest.ts', 'src/cli/process.ts', 'src/cli/reconciliation.ts', 'src/cli/resource-operations.ts', 'src/packages.ts', 'src/prerequisites.ts']);
 });
 
 test('CLI output tiers provide compact text by default and version-2 compact or legacy-pretty JSON', async (t) => {
@@ -4371,6 +4373,91 @@ test('add --source --dry-run previews the dependency declaration without writing
   assert.equal(result(collision).errorCode, 'DEPENDENCY_COLLISION');
   // Still nothing was written.
   assert.equal(await fs.readFile(manifestPath, 'utf8'), JSON.stringify({ schemaVersion: 1, resources: [], dependencies: [{ type: 'npm', name: 'example-package' }] }));
+});
+
+test('policy exemption add/remove are validated, previewable, idempotent, and preserve the release-age minimum', async (t) => {
+  const { repo } = await fixture(t);
+  const manifestPath = path.join(repo, 'pi-sync.json');
+  const lockPath = path.join(repo, 'pi-sync.lock.json');
+  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  manifest.dependencies = [{ type: 'github', repository: 'codedealer/pi-tps' }];
+  manifest.policy = { minimumReleaseAgeDays: 14, releaseAgeExemptions: ['example/existing'] };
+  manifest.requiredTools = ['gh'];
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  await fs.writeFile(lockPath, `${JSON.stringify({ schemaVersion: 1, packages: [] }, null, 2)}\n`);
+  const original = await fs.readFile(manifestPath, 'utf8');
+
+  const preview = run(['policy', 'exemption', 'add', 'codedealer/pi-tps', '--dry-run', '--repo', repo]);
+  assert.equal(preview.status, 0, `${preview.stderr}\n${preview.stdout}`);
+  assert.equal(preview.error, undefined);
+  const previewOutput = result(preview);
+  assert.equal(previewOutput.mode, 'preview');
+  assert.equal(previewOutput.action, 'added');
+  assert.equal(previewOutput.minimumReleaseAgeDays, 14);
+  assert.deepEqual(previewOutput.releaseAgeExemptions, ['example/existing', 'codedealer/pi-tps']);
+  assert.equal(await fs.readFile(manifestPath, 'utf8'), original, 'preview must not write the manifest');
+
+  const added = run(['policy', 'exemption', 'add', 'codedealer/pi-tps', '--repo', repo]);
+  assert.equal(added.status, 0, `${added.stderr}\n${added.stdout}`);
+  assert.equal(result(added).action, 'added');
+  let afterAdd = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  assert.equal(afterAdd.policy.minimumReleaseAgeDays, 14);
+  assert.deepEqual(afterAdd.policy.releaseAgeExemptions, ['example/existing', 'codedealer/pi-tps']);
+  assert.deepEqual(afterAdd.requiredTools, ['gh']);
+  assert.deepEqual(afterAdd.dependencies, [{ type: 'github', repository: 'codedealer/pi-tps' }]);
+
+  const repeatedAdd = run(['policy', 'exemption', 'add', 'codedealer/pi-tps', '--repo', repo]);
+  assert.equal(repeatedAdd.status, 0, repeatedAdd.stderr);
+  assert.equal(result(repeatedAdd).action, 'already-exempt');
+  assert.deepEqual(JSON.parse(await fs.readFile(manifestPath, 'utf8')).policy.releaseAgeExemptions, ['example/existing', 'codedealer/pi-tps']);
+  const beforeRemovePreview = await fs.readFile(manifestPath, 'utf8');
+  const removePreview = run(['policy', 'exemption', 'remove', 'codedealer/pi-tps', '--dry-run', '--repo', repo]);
+  assert.equal(removePreview.status, 0, `${removePreview.stderr}\n${removePreview.stdout}`);
+  assert.equal(result(removePreview).action, 'removed');
+  assert.deepEqual(result(removePreview).releaseAgeExemptions, ['example/existing']);
+  assert.equal(await fs.readFile(manifestPath, 'utf8'), beforeRemovePreview, 'remove preview must not write the manifest');
+
+  const removed = run(['policy', 'exemption', 'remove', 'codedealer/pi-tps', '--repo', repo]);
+  assert.equal(removed.status, 0, `${removed.stderr}\n${removed.stdout}`);
+  assert.equal(result(removed).action, 'removed');
+  afterAdd = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  assert.equal(afterAdd.policy.minimumReleaseAgeDays, 14);
+  assert.deepEqual(afterAdd.policy.releaseAgeExemptions, ['example/existing']);
+  const repeatedRemove = run(['policy', 'exemption', 'remove', 'codedealer/pi-tps', '--repo', repo]);
+  assert.equal(repeatedRemove.status, 0, repeatedRemove.stderr);
+  assert.equal(result(repeatedRemove).action, 'not-exempt');
+
+  for (const invalid of ['npm:package', '@scope/package', 'owner', 'owner/repo/extra', 'owner/repo?ref=main']) {
+    const rejected = run(['policy', 'exemption', 'add', invalid, '--repo', repo]);
+    assert.equal(rejected.status, 2, `${invalid}: ${rejected.stdout}`);
+    assert.match(result(rejected).error, /exact GitHub OWNER\/REPOSITORY/);
+  }
+  assert.deepEqual(JSON.parse(await fs.readFile(manifestPath, 'utf8')).policy, {
+    minimumReleaseAgeDays: 14, releaseAgeExemptions: ['example/existing'],
+  });
+});
+
+test('policy exemption add creates only the default minimum when policy is absent', async (t) => {
+  const { repo } = await fixture(t);
+  const manifestPath = path.join(repo, 'pi-sync.json');
+  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const added = run(['policy', 'exemption', 'add', 'codedealer/pi-tps', '--repo', repo]);
+  assert.equal(added.status, 0, `${added.stderr}\n${added.stdout}`);
+  assert.deepEqual(JSON.parse(await fs.readFile(manifestPath, 'utf8')).policy, {
+    minimumReleaseAgeDays: 7, releaseAgeExemptions: ['codedealer/pi-tps'],
+  });
+});
+
+test('removing the final exemption preserves the minimum and drops only the empty exemption list', async (t) => {
+  const { repo } = await fixture(t);
+  const manifestPath = path.join(repo, 'pi-sync.json');
+  const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+  manifest.policy = { minimumReleaseAgeDays: 11, releaseAgeExemptions: ['codedealer/pi-tps'] };
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const removed = run(['policy', 'exemption', 'remove', 'codedealer/pi-tps', '--repo', repo]);
+  assert.equal(removed.status, 0, `${removed.stderr}\n${removed.stdout}`);
+  assert.deepEqual(JSON.parse(await fs.readFile(manifestPath, 'utf8')).policy, { minimumReleaseAgeDays: 11 });
 });
 
 test('add --list and add --all reject --dry-run because discovery is read-only', async (t) => {

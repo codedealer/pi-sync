@@ -27,6 +27,7 @@ uncaught failures to either the structured JSON error envelope or compact text e
 | `apply` | `commands/apply.ts` | `manifest.ts`, `reconciliation.ts`, `local-state.ts`, `../packages.ts` | `ApplyInput`, `ApplyOutput` |
 | `sync` | `commands/sync.ts` | `manifest.ts`, `reconciliation.ts`, `local-state.ts`, `resource-operations.ts` | `SyncInput`, `SyncOutput` |
 | `add`, `remove` | `commands/resources.ts` | `manifest.ts`, `resource-operations.ts`, `reconciliation.ts`, `local-state.ts`, `process.ts` | `AddOutput`, `RemoveOutput` |
+| `policy exemption` | `commands/policy.ts` | `manifest.ts`, `resource-operations.ts` | `PolicyExemptionInput`, `PolicyExemptionOutput` |
 | `bootstrap` | `commands/bootstrap.ts` | `../prerequisites.ts`, `manifest.ts`, `reconciliation.ts`, `resource-operations.ts`, `process.ts` | `BootstrapInput`, `BootstrapOutput`, `BootstrapErrorCode` |
 | `update` | `commands/update.ts` | `../packages.ts`, `manifest.ts`, `local-state.ts` | `UpdateInput`, `UpdateOutput`, `PackageUpdate` |
 | `push` | `commands/push.ts` | `manifest.ts`, `reconciliation.ts`, `resource-operations.ts`, `process.ts` | `PushInput`, `PushOutput`, `PushChange` |
@@ -36,6 +37,7 @@ uncaught failures to either the structured JSON error envelope or compact text e
 Notes on the seams:
 
 - `update` only discovers, approves, installs, and persists the new exact package pins. It does not publish; use the separate `push` command after reviewing the update.
+- `policy exemption add|remove` edits only the exact GitHub repository age-exemption list. It accepts a missing package pin so it can unblock first-time update discovery, but validates the full setup repository and uses the concurrency-guarded atomic manifest writer. It preserves the configured minimum release age and never provides an override for it.
 - `push` reports what happened, not the diff: a bare `push` emits the
   published commit, branch/upstream, and the changed managed paths (no diff,
   no digest); the full managed diff appears only in `push --dry-run`, on
@@ -60,7 +62,7 @@ Notes on the seams:
 combinations, and returns the discriminated `CommandRequest` union
 (`StatusRequest`, `ApplyRequest`, `AddRequest`,
 `RemoveRequest`, `AddResourceDiscoveryRequest`, `PullRequest`, `PushRequest`, `UpdateRequest`, `PiUpdateRequest`,
-`SyncRequest`, `BootstrapRequest`, `VersionRequest`). It never touches the
+`PolicyExemptionRequest`, `SyncRequest`, `BootstrapRequest`, `VersionRequest`). It never touches the
 repository or Git.
 
 ## Shared domain modules

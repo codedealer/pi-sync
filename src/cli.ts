@@ -14,6 +14,7 @@ import { runUpdate } from './cli/commands/update.js';
 import { runPiUpdate } from './cli/commands/pi-update.js';
 import { runPush } from './cli/commands/push.js';
 import { runPull } from './cli/commands/pull.js';
+import { runPolicyExemption } from './cli/commands/policy.js';
 
 const VALIDATION_ERROR = 2;
 const OPERATION_ERROR = 1;
@@ -116,6 +117,10 @@ async function main(args: string[], format: OutputFormat) {
     return;
   }
   const repo = path.resolve(request.repo);
+  if (request.command === 'policy') {
+    emitOutput(await runPolicyExemption({ repo, operation: request.operation, repository: request.repository, dryRun: request.dryRun }));
+    return;
+  }
   const agentDir = path.resolve(request.agentDir);
   if (command === 'pi-update') {
     emitOutput(await runPiUpdate({ repo, agentDir, apply: request.apply }));

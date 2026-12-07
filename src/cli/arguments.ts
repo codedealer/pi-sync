@@ -39,6 +39,9 @@ export interface PullRequest extends RequestBase { command: 'pull'; repo: string
 export interface PushRequest extends RequestBase { command: 'push'; repo: string; publish: boolean; message?: string }
 export interface UpdateRequest extends RequestBase { command: 'update'; repo: string; apply: boolean; approveInstalls: boolean }
 export interface PiUpdateRequest extends RequestBase { command: 'pi-update'; repo: string; apply: boolean }
+export interface PolicyExemptionRequest {
+  command: 'policy'; repo: string; operation: 'add' | 'remove'; repository: string; dryRun: boolean;
+}
 export interface SyncRequest extends RequestBase { command: 'sync'; repo: string; apply: boolean }
 export interface BootstrapRequest {
   command: 'bootstrap'; repo: string; repoUrl?: string; agentDir: string; binDir: string;
@@ -46,8 +49,10 @@ export interface BootstrapRequest {
 }
 export interface VersionRequest { command: 'version' }
 export type CommandRequest = StatusRequest | ApplyRequest | AddRequest | RemoveRequest |
-  PullRequest | PushRequest | UpdateRequest | PiUpdateRequest | SyncRequest | BootstrapRequest | VersionRequest;
-
+  PullRequest | PushRequest | UpdateRequest | PiUpdateRequest | PolicyExemptionRequest | SyncRequest | BootstrapRequest | VersionRequest;
+export interface PolicyExemptionRequest {
+  command: 'policy'; repo: string; operation: 'add' | 'remove'; repository: string; dryRun: boolean;
+}
 const RESOURCE_TARGET_ROOTS: Record<(typeof RESOURCE_TYPES)[number], string> = {
   skill: 'skills', extension: 'extensions', prompt: 'prompts', agent: 'agents', role: 'roles', workflow: 'workflows',
 };
@@ -156,15 +161,33 @@ function buildRequest(command: string, options: Options): CommandRequest {
   }
 }
 
+function parsePolicyRequest(argv: string[]): PolicyExemptionRequest {
+  if (argv[1] !== 'exemption' || !['add', 'remove'].includes(argv[2]) || !argv[3] || argv[3].startsWith('--')) {
+    throw new Error('Usage: pi-sync policy exemption <add|remove> OWNER/REPOSITORY [--repo PATH] [--dry-run]');
+  }
+  let repo = process.env.PI_SYNC_REPO_DIR ?? DEFAULT_SETUP_REPO;
+  let dryRun = false;
+  for (let i = 4; i < argv.length; i++) {
+    if (argv[i] === '--dry-run') dryRun = true;
+    else if (argv[i] === '--repo') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error('--repo requires a value');
+      repo = value;
+    } else throw new Error(`Unknown policy option: ${argv[i]}`);
+  }
+  return { command: 'policy', repo, operation: argv[2] as 'add' | 'remove', repository: argv[3], dryRun };
+}
+
 export function parseCommandRequest(argv: string[]): CommandRequest {
   const command = argv[0];
   if (command === '--version') {
     if (argv.length > 1) throw new Error('--version does not accept additional arguments');
     return { command: 'version' };
   }
+  if (command === 'policy') return parsePolicyRequest(argv);
   const commands = ['status', 'pull', 'apply', 'add', 'remove', 'bootstrap', 'update', 'push', 'pi-update', 'sync'];
   if (!commands.includes(command)) {
-    throw new Error('Usage: pi-sync --version | pi-sync <status|pull|apply|add|remove|update|pi-update|push|bootstrap|sync> [--repo PATH] [--repo-url URL] [--agent-dir PATH] [--no-fetch] [--target RESOURCE-PATH | --source PACKAGE | --stale] [--list] [--all] [--keep-local] [--dry-run] [--approve-installs] [--uninstall] [--message TEXT] [--json] [--pretty]');
+    throw new Error('Usage: pi-sync --version | pi-sync <status|pull|apply|add|remove|update|pi-update|push|bootstrap|sync|policy> [--repo PATH] [--repo-url URL] [--agent-dir PATH] [--no-fetch] [--target RESOURCE-PATH | --source PACKAGE | --stale] [--list] [--all] [--keep-local] [--dry-run] [--approve-installs] [--uninstall] [--message TEXT] [--json] [--pretty]; policy syntax: pi-sync policy exemption <add|remove> OWNER/REPOSITORY');
   }
   return buildRequest(command, parseOptions(argv.slice(1)));
 }

@@ -142,7 +142,15 @@ pi-sync add --source npm:PACKAGE --repo /path/to/private-setup
 pi-sync add --source github:OWNER/REPOSITORY --repo /path/to/private-setup
 ```
 
-Then inspect the release-age-gated preview and the exact proposed lock entries. For an in-house GitHub package that should not wait seven days, declare its exact `OWNER/REPOSITORY` in `policy.releaseAgeExemptions`; this bypasses only that repository's age check. Other GitHub repositories and all npm packages retain the minimum age, and exempt releases still require trustworthy metadata and immutable commit pins:
+For an in-house GitHub package that should not wait seven days, manage its exact `OWNER/REPOSITORY` exemption through the supported CLI rather than editing `pi-sync.json` directly. This bypasses only that repository's age check; other GitHub repositories and all npm packages retain the minimum age, and exempt releases still require trustworthy metadata and immutable commit pins. Preview with `--dry-run` first. Repeated add/remove operations are safe no-ops. The command preserves the repository-owned `minimumReleaseAgeDays` (at least seven) and cannot lower it. Remove a temporary exemption when it is no longer needed:
+```sh
+pi-sync policy exemption add OWNER/REPOSITORY --dry-run --repo /path/to/private-setup
+pi-sync policy exemption add OWNER/REPOSITORY --repo /path/to/private-setup
+# Later, remove it when no longer needed:
+pi-sync policy exemption remove OWNER/REPOSITORY --dry-run --repo /path/to/private-setup
+pi-sync policy exemption remove OWNER/REPOSITORY --repo /path/to/private-setup
+```
+
 
 ```sh
 pi-sync update --dry-run --repo /path/to/private-setup
