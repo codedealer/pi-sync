@@ -30,7 +30,7 @@ export interface UpdateInput {
 // reflects current repository content; discoverUpdates runtime-validates the
 // rest of what it reads.
 interface PolicyManifest {
-  policy?: { minimumReleaseAgeDays?: number };
+  policy?: { minimumReleaseAgeDays?: number; releaseAgeExemptions?: string[] };
 }
 
 export interface InstalledPackage {

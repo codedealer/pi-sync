@@ -61,7 +61,7 @@ Place `pi-sync.json` and `pi-sync.lock.json` at the root of the setup repository
     { "type": "npm", "name": "example-package" },
     { "type": "github", "repository": "OWNER/pi-extension" }
   ],
-  "policy": { "minimumReleaseAgeDays": 7 },
+  "policy": { "minimumReleaseAgeDays": 7, "releaseAgeExemptions": ["OWNER/pi-extension"] },
   "requiredTools": ["gh"]
 }
 ```
@@ -80,7 +80,7 @@ Bootstrap checks command availability and reports detected versions. It installs
 
 Deterministic host-injected platform fixtures validate asset selection but do not claim native behavior. A dedicated CI workflow runs the intercepted-download install, execution, temporary user-path, and PATH-discovery smoke test on native macOS and Windows runners. Linux adapter tests run on the host test environment. They do not represent executed WSL, container, or remote environments, which remain unverified as deployment targets.
 
-The policy is repository-owned. `minimumReleaseAgeDays` defaults to seven and may not be set below seven, and machines cannot override it. The corresponding lockfile starts empty until `pi-sync update` resolves mature releases:
+The policy is repository-owned. `minimumReleaseAgeDays` defaults to seven and may not be set below seven, and machines cannot override it. To install an in-house GitHub extension immediately, add its exact `OWNER/REPOSITORY` to `policy.releaseAgeExemptions`; this bypasses only the age check for that GitHub repository. All other repositories and all npm packages retain the minimum age. Exempt releases still require valid GitHub release metadata and are pinned to immutable commit SHAs. Keep this explicit allowlist narrow and review changes to it like dependency trust decisions. The corresponding lockfile starts empty until `pi-sync update` resolves eligible releases:
 
 ```json
 {

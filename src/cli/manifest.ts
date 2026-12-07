@@ -280,9 +280,14 @@ export async function validateRepository(repo: string, { allowMissingPins = fals
   const allowedManifestKeys = ['schemaVersion', 'resources', 'dependencies'];
   if (Object.hasOwn((manifest ?? {}) as Record<string, unknown>, 'policy')) {
     allowedManifestKeys.push('policy');
-    const policy = (manifest as { policy?: { minimumReleaseAgeDays?: unknown } }).policy;
-    if (!hasExactKeys(policy, ['minimumReleaseAgeDays']) || !Number.isInteger(policy?.minimumReleaseAgeDays) || (policy as { minimumReleaseAgeDays: number }).minimumReleaseAgeDays < 7) {
-      throw new Error('Manifest policy.minimumReleaseAgeDays must be an integer of at least seven days');
+    const policy = (manifest as { policy?: { minimumReleaseAgeDays?: unknown; releaseAgeExemptions?: unknown } }).policy;
+    const policyKeys = policy && Object.hasOwn(policy, 'releaseAgeExemptions')
+      ? ['minimumReleaseAgeDays', 'releaseAgeExemptions']
+      : ['minimumReleaseAgeDays'];
+    const exemptions = policy?.releaseAgeExemptions;
+    if (!hasExactKeys(policy, policyKeys) || !Number.isInteger(policy?.minimumReleaseAgeDays) || (policy as { minimumReleaseAgeDays: number }).minimumReleaseAgeDays < 7 ||
+        (exemptions !== undefined && (!Array.isArray(exemptions) || exemptions.some((repository) => typeof repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) || new Set(exemptions).size !== exemptions.length))) {
+      throw new Error('Manifest policy must set minimumReleaseAgeDays to an integer of at least seven days and may include unique GitHub releaseAgeExemptions in OWNER/REPOSITORY form');
     }
   }
   if (Object.hasOwn((manifest ?? {}) as Record<string, unknown>, 'settings')) allowedManifestKeys.push('settings');

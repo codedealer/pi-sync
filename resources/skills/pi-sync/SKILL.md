@@ -142,13 +142,13 @@ pi-sync add --source npm:PACKAGE --repo /path/to/private-setup
 pi-sync add --source github:OWNER/REPOSITORY --repo /path/to/private-setup
 ```
 
-Then inspect the release-age-gated preview and the exact proposed lock entries:
+Then inspect the release-age-gated preview and the exact proposed lock entries. For an in-house GitHub package that should not wait seven days, declare its exact `OWNER/REPOSITORY` in `policy.releaseAgeExemptions`; this bypasses only that repository's age check. Other GitHub repositories and all npm packages retain the minimum age, and exempt releases still require trustworthy metadata and immutable commit pins:
 
 ```sh
 pi-sync update --dry-run --repo /path/to/private-setup
 ```
 
-The setup repository's `pi-sync.json` owns `policy.minimumReleaseAgeDays` (at least seven days; defaults to seven). Machine arguments and local settings cannot lower it. npm pins are exact published versions; GitHub pins are immutable commit SHAs with release tag and timestamp retained for review. Missing or untrustworthy release timestamps/SHAs stop update discovery closed. `update --dry-run` does not modify pins or install packages. Run bare `update` only when the user explicitly asks to apply the reviewed update:
+The setup repository's `pi-sync.json` owns `policy.minimumReleaseAgeDays` (at least seven days; defaults to seven) and optional exact GitHub repository exemptions in `policy.releaseAgeExemptions`. Machine arguments and local settings cannot lower the age threshold. npm pins are exact published versions; GitHub pins are immutable commit SHAs with release tag and timestamp retained for review. Missing or untrustworthy release timestamps/SHAs stop update discovery closed. `update --dry-run` does not modify pins or install packages. Run bare `update` only when the user explicitly asks to apply the reviewed update:
 
 ```sh
 pi-sync update --repo /path/to/private-setup --agent-dir "$PI_CODING_AGENT_DIR"

@@ -118,10 +118,28 @@ test('update preview applies the repository-owned seven-day minimum and does not
   assert.equal(preview.status, 0, preview.stderr || preview.stdout);
   const response = output(preview);
   assert.equal(response.minimumReleaseAgeDays, 7);
+
   assert.equal(response.policySource, 'setup repository pi-sync.json');
   assert.equal(response.updates[0].to.version, '1.0.0');
   assert.equal(await fs.readFile(path.join(f.repo, 'pi-sync.lock.json'), 'utf8'), before);
   assert.equal((await entries(f)).some(({ tool }) => tool === 'pi'), false);
+});
+
+test('release-age exemptions apply only to explicitly listed GitHub repositories', async (t) => {
+  const dependencies = [
+    { type: 'github', repository: 'acme/in-house-extension' },
+    { type: 'github', repository: 'third-party/extension' },
+  ];
+  const f = await setup(t, {
+    dependencies,
+    policy: { minimumReleaseAgeDays: 7, releaseAgeExemptions: ['acme/in-house-extension'] },
+  });
+  const recentRelease = [{ tag_name: 'v1.0.0', published_at: new Date(Date.now() - 86400000).toISOString(), draft: false, prerelease: false }];
+  const preview = run(f, ['update', '--dry-run'], { FAKE_RELEASES: JSON.stringify(recentRelease) });
+  assert.equal(preview.status, 0, preview.stderr || preview.stdout);
+  assert.deepEqual(output(preview).updates.map(({ to }) => to.repository), ['acme/in-house-extension']);
+  assert.deepEqual((await entries(f)).filter(({ tool }) => tool === 'git').length, 1,
+    'only the exempt repository resolves an immediate install pin');
 });
 
 test('update requires first-install approval and writes the new exact lock only after Pi install succeeds', async (t) => {

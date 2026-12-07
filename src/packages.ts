@@ -131,13 +131,20 @@ async function githubCandidate(dep: any, current: any, eligible: any) {
 export async function discoverUpdates(manifest: any, lock: any, now: any = Date.now()) {
   const minimumReleaseAgeDays = manifest.policy?.minimumReleaseAgeDays ?? MINIMUM_RELEASE_AGE_DAYS;
   if (!Number.isInteger(minimumReleaseAgeDays) || minimumReleaseAgeDays < MINIMUM_RELEASE_AGE_DAYS) throw new Error('Repository policy minimumReleaseAgeDays must be an integer of at least seven days');
+  const exemptions = manifest.policy?.releaseAgeExemptions ?? [];
+  if (!Array.isArray(exemptions) || exemptions.some((repository: any) => typeof repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) || new Set(exemptions).size !== exemptions.length) {
+    throw new Error('Repository policy releaseAgeExemptions must contain unique GitHub OWNER/REPOSITORY identities');
+  }
   const ageCutoffMs = minimumReleaseAgeDays * 24 * 60 * 60 * 1000;
   const eligible = (date: any) => validDate(date) && now - Date.parse(date) >= ageCutoffMs;
   const current = new Map<string, any>(lock.packages.map((item: any) => [packageIdentity(item), item] as [string, any]));
   const updates = [];
   for (const dep of manifest.dependencies) {
     const old = current.get(packageIdentity(dep));
-    const next = dep.type === 'npm' ? await npmCandidate(dep, old, eligible) : await githubCandidate(dep, old, eligible);
+    const packageEligible = dep.type === 'github' && exemptions.includes(dep.repository)
+      ? (date: any) => validDate(date)
+      : eligible;
+    const next = dep.type === 'npm' ? await npmCandidate(dep, old, packageEligible) : await githubCandidate(dep, old, packageEligible);
     if (next && (!old || packageIdentity(next) === packageIdentity(old))) updates.push({ from: old ?? null, to: next, installSpec: packageSpec(next) });
   }
   return updates;
