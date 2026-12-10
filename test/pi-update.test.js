@@ -12,7 +12,7 @@ const packageName = '@earendil-works/pi-coding-agent';
 
 
 
-async function fixture(t, { policy = 7, versions = ['1.2.0', '1.3.0'], managerBehavior = '', manager = 'npm' } = {}) {
+async function fixture(t, { policy = 7, includePolicy = true, versions = ['1.2.0', '1.3.0'], managerBehavior = '', manager = 'npm' } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-sync-pi-update-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const repo = path.join(root, 'setup');
@@ -38,7 +38,8 @@ async function fixture(t, { policy = 7, versions = ['1.2.0', '1.3.0'], managerBe
   await fs.mkdir(path.join(packageDir, 'dist'), { recursive: true });
   await fs.mkdir(executableDir, { recursive: true });
   await fs.mkdir(fakeBin, { recursive: true });
-  const manifest = { schemaVersion: 1, resources: [], dependencies: [], ...(policy === undefined ? {} : { policy: { minimumReleaseAgeDays: policy } }) };
+  const manifestPolicy = typeof policy === 'object' ? policy : { minimumReleaseAgeDays: policy };
+  const manifest = { schemaVersion: 1, resources: [], dependencies: [], ...(includePolicy ? { policy: manifestPolicy } : {}) };
   const lock = { schemaVersion: 1, packages: [] };
   await fs.writeFile(path.join(repo, 'pi-sync.json'), JSON.stringify(manifest, null, 2) + '\n');
   await fs.writeFile(path.join(repo, 'pi-sync.lock.json'), JSON.stringify(lock, null, 2) + '\n');
@@ -231,6 +232,55 @@ test('pi-update previews newest mature stable Pi version read-only', async (t) =
   assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
   assert.equal(await fs.readFile(path.join(f.packageRoot, 'package.json'), 'utf8').then((text) => JSON.parse(text).version), '1.0.0');
   assert.deepEqual(await managerCalls(f.log), ['root --global', 'prefix --global']);
+});
+
+test('pi-update accepts validated release-age exemptions without applying them to Pi eligibility', async (t) => {
+  const f = await fixture(t, { policy: { minimumReleaseAgeDays: 7, releaseAgeExemptions: ['owner/repository'] } });
+  const result = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], f.env);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const output = json(result);
+  assert.equal(output.minimumReleaseAgeDays, 7);
+  // 1.3.0 is only two days old; the GitHub exemption must not make it eligible.
+  assert.equal(output.candidate.version, '1.2.0');
+  assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
+});
+
+test('pi-update applies with minimum release age and release-age exemptions together', async (t) => {
+  const f = await fixture(t, { policy: { minimumReleaseAgeDays: 7, releaseAgeExemptions: ['owner/repository'] } });
+  const result = run(['pi-update', '--repo', f.repo, '--agent-dir', f.agentDir], f.env);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const output = json(result);
+  assert.equal(output.mode, 'applied');
+  assert.equal(output.minimumReleaseAgeDays, 7);
+  assert.equal(output.installedVersion, '1.2.0');
+  assert.equal(await fs.readFile(path.join(f.packageRoot, 'package.json'), 'utf8').then((text) => JSON.parse(text).version), '1.2.0');
+  assert.equal((await managerCalls(f.log)).filter((call) => call.startsWith('install ')).length, 1);
+  assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
+});
+test('pi-update defaults to a seven-day minimum when policy is absent', async (t) => {
+  const f = await fixture(t, { includePolicy: false });
+  const result = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], f.env);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(json(result).minimumReleaseAgeDays, 7);
+  assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
+});
+
+
+test('pi-update rejects malformed release-age exemptions and unsupported policy keys closed', async (t) => {
+  for (const policy of [
+    { minimumReleaseAgeDays: 7, releaseAgeExemptions: ['not-an-identity'] },
+    { minimumReleaseAgeDays: 7, releaseAgeExemptions: ['owner/repository', 'owner/repository'] },
+    { minimumReleaseAgeDays: 7, releaseAgeExemptions: 'owner/repository' },
+    { minimumReleaseAgeDays: 7, releaseAgeExemptions: ['owner/repo', 42] },
+    { minimumReleaseAgeDays: 7, releaseAgeExemptions: [], unexpected: true },
+  ]) {
+    const f = await fixture(t, { policy });
+    const result = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], f.env);
+    assert.notEqual(result.status, 0);
+    assert.match(json(result).error, /minimumReleaseAgeDays.*releaseAgeExemptions.*stopped closed/);
+    assert.equal((await managerCalls(f.log)).some((call) => /^(install|add) /.test(call)), false);
+    assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
+  }
 });
 
 test('pi-update installs the exact rechecked version with scripts disabled', async (t) => {

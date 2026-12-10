@@ -174,9 +174,15 @@ async function repositoryPolicy(repo: string): Promise<number> {
   }
   if (!Object.hasOwn(manifest, 'policy')) return 7;
   const policy = manifest.policy;
-  if (!policy || typeof policy !== 'object' || Array.isArray(policy) || Object.keys(policy).length !== 1 ||
-      !Number.isInteger(policy.minimumReleaseAgeDays) || policy.minimumReleaseAgeDays < 7) {
-    throw new Error('Manifest policy.minimumReleaseAgeDays must be an integer of at least seven days; Pi update discovery stopped closed.');
+  const exemptions = policy?.releaseAgeExemptions;
+  const supportedKeys = ['minimumReleaseAgeDays', 'releaseAgeExemptions'];
+  const invalidExemptions = exemptions !== undefined && (!Array.isArray(exemptions) ||
+    exemptions.some((repository: unknown) => typeof repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) ||
+    new Set(exemptions).size !== exemptions.length);
+  if (!policy || typeof policy !== 'object' || Array.isArray(policy) ||
+      !Object.hasOwn(policy, 'minimumReleaseAgeDays') || Object.keys(policy).some((key) => !supportedKeys.includes(key)) ||
+      !Number.isInteger(policy.minimumReleaseAgeDays) || policy.minimumReleaseAgeDays < 7 || invalidExemptions) {
+    throw new Error('Manifest policy must set minimumReleaseAgeDays to an integer of at least seven days and may include unique GitHub releaseAgeExemptions in OWNER/REPOSITORY form; Pi update discovery stopped closed.');
   }
   return policy.minimumReleaseAgeDays;
 }
