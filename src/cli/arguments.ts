@@ -79,6 +79,7 @@ function parseOptions(argv: string[]): Options {
     const arg = argv[i];
     if (['--repo', '--repo-url', '--agent-dir', '--bin-dir', '--source', '--target', '--message'].includes(arg)) {
       const value = argv[++i];
+      if (arg === '--agent-dir' && value === '') continue;
       if (!value || value.startsWith('--')) throw new Error(`${arg} requires a value`);
       if (arg === '--repo') options.repo = value;
       else if (arg === '--repo-url') options.repoUrl = value;

@@ -5584,6 +5584,18 @@ test('omitted --repo without PI_SYNC_REPO_DIR defaults to ~/.pi-sync/setup under
   assert.equal(output.actions[0].target, 'skills/home-skill');
 });
 
+test('empty --agent-dir falls back to the default agent directory', async (t) => {
+  const { repo } = await fixture(t);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-sync-agent-dir-default-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  await fs.mkdir(home);
+
+  const response = run(['status', '--no-fetch', '--repo', repo, '--agent-dir', ''], repoDefaultEnv({ HOME: home, USERPROFILE: home }));
+  assert.equal(response.status, 0, `${response.stderr}\n${response.stdout}`);
+  assert.equal(result(response).actions[0].target, 'skills/hello');
+});
+
 test('bootstrap rejects --repo-dir and accepts the unified --repo flag', () => {
   const response = runRawWith(cli, ['bootstrap', '--repo-dir', path.join(os.tmpdir(), 'never'), '--json'], repoDefaultEnv());
   assert.equal(response.status, 2, `${response.stderr}\n${response.stdout}`);
