@@ -51,8 +51,8 @@ function compareVersions(left: string, right: string): number {
 //     whose manifest is the official package with a valid version and bin.
 // The version is read from the manager-reported path, so a content-addressed
 // store that relocates the package on install needs no special handling.
-async function findPiLauncher(): Promise<string> {
-  for (const directory of (process.env.PATH ?? '').split(path.delimiter)) {
+async function findPiLauncher(searchPath = process.env.PATH ?? ''): Promise<string> {
+  for (const directory of searchPath.split(path.delimiter)) {
     if (!directory) continue;
     for (const name of LAUNCHER_NAMES) {
       const candidate = path.join(directory, name);
@@ -86,21 +86,20 @@ async function officialPackage(packageRoot: string): Promise<string | null> {
   return version;
 }
 
-async function globalRoot(manager: Manager): Promise<string | null> {
-  const result = await runCommand(manager, ['root', '--global']);
+async function globalRoot(manager: Manager, env: NodeJS.ProcessEnv): Promise<string | null> {
+  const result = await runCommand(manager, ['root', '--global'], env);
   if (result.error || result.status !== 0 || !result.stdout.trim()) return null;
   try { return await fs.realpath(result.stdout.trim()); } catch { return null; }
 }
 
-async function managerGlobalBin(manager: Manager): Promise<string | null> {
+async function managerGlobalBin(manager: Manager, env: NodeJS.ProcessEnv): Promise<string | null> {
   const args = manager === 'npm' ? ['prefix', '--global'] : ['bin', '--global'];
-  const result = await runCommand(manager, args);
+  const result = await runCommand(manager, args, env);
   if (result.error || result.status !== 0 || !result.stdout.trim()) return null;
   // npm's global bin is prefix/bin on POSIX but the prefix itself on Windows.
   const directory = manager === 'npm' && process.platform !== 'win32' ? path.join(result.stdout.trim(), 'bin') : result.stdout.trim();
   try { return await fs.realpath(directory); } catch { return null; }
 }
-
 
 // pnpm's JSON output on Windows reports package paths with the
 // extended-length prefix (\\?\C:\...), while the manager's global root
@@ -114,13 +113,12 @@ export function stripExtendedPrefix(p: string): string {
   return p;
 }
 
-async function managedPackageRoot(manager: Manager, root: string): Promise<string | null> {
+async function managedPackageRoot(manager: Manager, root: string, env: NodeJS.ProcessEnv): Promise<string | null> {
   const directPath = path.join(root, ...PACKAGE_NAME.split('/'));
   try { return await fs.realpath(directPath); }
   catch (error: any) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
   if (manager !== 'pnpm') return null;
-
-  const result = await runCommand(manager, ['list', '--global', '--depth', '0', '--json']);
+  const result = await runCommand(manager, ['list', '--global', '--depth', '0', '--json'], env);
   if (result.error || result.status !== 0) return null;
   try {
     const output = JSON.parse(result.stdout);
@@ -134,12 +132,14 @@ async function managedPackageRoot(manager: Manager, root: string): Promise<strin
   } catch { return null; }
 }
 
-async function detectInstallation(): Promise<Installation> {
-  const launcher = await findPiLauncher();
+async function detectInstallation(pnpmEnv: NodeJS.ProcessEnv = process.env, override = false): Promise<Installation> {
+  const managers: Manager[] = override ? ['pnpm'] : ['npm', 'pnpm'];
+  const launcher = override ? null : await findPiLauncher();
   const matches: Installation[] = [];
-  for (const manager of ['npm', 'pnpm'] as const) {
-    const root = await globalRoot(manager);
-    const bin = await managerGlobalBin(manager);
+  for (const manager of managers) {
+    const env = manager === 'pnpm' ? pnpmEnv : process.env;
+    const root = await globalRoot(manager, env);
+    const bin = await managerGlobalBin(manager, env);
     if (!root || !bin) continue;
     let managerLauncher: string | null = null;
     for (const name of LAUNCHER_NAMES) {
@@ -148,19 +148,19 @@ async function detectInstallation(): Promise<Installation> {
       catch (error: any) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
     }
     if (!managerLauncher) continue;
-    if (process.platform === 'win32' ? managerLauncher.toLowerCase() !== launcher.toLowerCase() : managerLauncher !== launcher) continue;
-    const packageRoot = await managedPackageRoot(manager, root);
+    if (launcher && (process.platform === 'win32' ? managerLauncher.toLowerCase() !== launcher.toLowerCase() : managerLauncher !== launcher)) continue;
+    const packageRoot = await managedPackageRoot(manager, root, env);
     if (!packageRoot) continue;
     const version = await officialPackage(packageRoot);
     if (!version) continue;
-    matches.push({ method: manager, packageRoot, version, launcher });
+    matches.push({ method: manager, packageRoot, version, launcher: managerLauncher });
   }
   if (matches.length === 0) {
-    throw new Error('The Pi installation is not verifiably managed by global npm or pnpm. Install Pi globally with npm or pnpm before using pi-sync pi-update.');
+    throw new Error(override
+      ? 'PI_SYNC_PI_PNPM_HOME does not contain a verifiable global pnpm installation of the official Pi package. Check that the selected pnpm home owns Pi and is readable.'
+      : 'The Pi installation is not verifiably managed by global npm or pnpm. Install Pi globally with npm or pnpm before using pi-sync pi-update.');
   }
-  if (matches.length > 1) {
-    throw new Error('The Pi installation matches multiple global package managers; refusing an ambiguous update.');
-  }
+  if (matches.length > 1) throw new Error('The Pi installation matches multiple global package managers; refusing an ambiguous update.');
   return matches[0];
 }
 
@@ -221,24 +221,19 @@ async function findCandidate(installedVersion: string, minimumReleaseAgeDays: nu
   return selected ? { version: selected.version, publishedAt: selected.publishedAt, ageDays: Math.floor((now - selected.timestamp) / DAY_MS * 100) / 100 } : null;
 }
 
-async function install(manager: Manager, version: string): Promise<void> {
+async function install(manager: Manager, version: string, env: NodeJS.ProcessEnv): Promise<void> {
   const spec = `${PACKAGE_NAME}@${version}`;
   const args = manager === 'npm'
     ? ['install', '--global', '--ignore-scripts', '--no-audit', '--no-fund', spec]
     : ['add', '--global', '--ignore-scripts', spec];
-  const result = await runCommand(manager, args);
+  const result = await runCommand(manager, args, env);
   if (result.error || result.status !== 0) {
     const detail = result.error?.message ?? result.stderr.trim() ?? '';
     throw new Error(`${manager} could not install exact Pi version ${version}${detail ? `: ${detail}` : ''}`);
   }
 }
-async function verifyInstallation(expected: Installation, version: string): Promise<void> {
-  // pnpm's content-addressed global store relocates the package directory on
-  // every install (the path embeds the version and a content hash that also
-  // varies across pnpm versions), so package-root identity is not a stable
-  // invariant. detectInstallation already proves the detected package is the
-  // official one and is owned by the expected manager's global root.
-  const actual = await detectInstallation().catch(() => null);
+async function verifyInstallation(expected: Installation, version: string, pnpmEnv: NodeJS.ProcessEnv, override: boolean): Promise<void> {
+  const actual = await detectInstallation(pnpmEnv, override).catch(() => null);
   if (!actual || actual.method !== expected.method || actual.version !== version ||
       (process.platform === 'win32' ? actual.launcher.toLowerCase() !== expected.launcher.toLowerCase() : actual.launcher !== expected.launcher)) {
     throw new Error(`Pi installation verification failed; expected ${version} in the original ${expected.method} installation.`);
@@ -246,8 +241,33 @@ async function verifyInstallation(expected: Installation, version: string): Prom
 }
 
 export async function runPiUpdate({ repo, agentDir, apply }: PiUpdateInput) {
+  const override = process.env.PI_SYNC_PI_PNPM_HOME;
+  let pnpmEnv = process.env;
+  let scopedOverride = false;
+  if (override !== undefined) {
+    if (!override.trim() || !path.isAbsolute(override)) throw new Error('PI_SYNC_PI_PNPM_HOME must be a non-empty absolute path to the pnpm home that owns the intended Pi installation.');
+    let home: string;
+    try {
+      const info = await fs.stat(override);
+      if (!info.isDirectory()) throw new Error('not a directory');
+      home = await fs.realpath(override);
+    } catch (error: any) {
+      throw new Error(`PI_SYNC_PI_PNPM_HOME must name an existing readable pnpm home directory (${error.message}).`);
+    }
+    const pnpmBin = process.platform === 'win32' ? home : path.join(home, 'bin');
+    const pathEntries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+    pnpmEnv = {
+      ...process.env,
+      PATH: [pnpmBin, ...pathEntries].join(path.delimiter),
+      PNPM_HOME: home,
+      npm_config_global_dir: path.join(home, 'global'),
+      npm_config_global_bin_dir: pnpmBin,
+    };
+    scopedOverride = true;
+  }
   const minimumReleaseAgeDays = await repositoryPolicy(repo);
-  const installation = await detectInstallation();
+  const installation = await detectInstallation(pnpmEnv, scopedOverride);
+  const managerEnv = installation.method === 'pnpm' ? pnpmEnv : process.env;
   const candidate = await findCandidate(installation.version, minimumReleaseAgeDays);
   if (!apply || !candidate) {
     return { apiVersion: 2, command: 'pi-update', ok: true, exitCode: 0, mode: 'preview', localVersion: installation.version,
@@ -261,7 +281,7 @@ export async function runPiUpdate({ repo, agentDir, apply }: PiUpdateInput) {
     // local apply lock used by other Pi Sync operations.
     const currentPolicy = await repositoryPolicy(repo);
     if (currentPolicy !== minimumReleaseAgeDays) throw new Error('The setup repository release-age policy changed while preparing the update; no installation was performed. Run pi-sync pi-update again to preview.');
-    const currentInstallation = await detectInstallation();
+    const currentInstallation = await detectInstallation(pnpmEnv, scopedOverride);
     if (currentInstallation.version !== installation.version || currentInstallation.method !== installation.method || (process.platform === 'win32' ? currentInstallation.launcher.toLowerCase() !== installation.launcher.toLowerCase() : currentInstallation.launcher !== installation.launcher)) {
       throw new Error('The local Pi installation changed while preparing the update; retry pi-sync pi-update.');
     }
@@ -271,14 +291,14 @@ export async function runPiUpdate({ repo, agentDir, apply }: PiUpdateInput) {
     }
     let installFailure: Error | null = null;
     try {
-      await install(currentInstallation.method, currentCandidate.version);
-      await verifyInstallation(currentInstallation, currentCandidate.version);
+      await install(currentInstallation.method, currentCandidate.version, managerEnv);
+      await verifyInstallation(currentInstallation, currentCandidate.version, pnpmEnv, scopedOverride);
     } catch (error: any) { installFailure = error; }
     if (installFailure) {
       let rollbackError: string | null = null;
       try {
-        await install(currentInstallation.method, currentInstallation.version);
-        await verifyInstallation(currentInstallation, currentInstallation.version);
+        await install(currentInstallation.method, currentInstallation.version, managerEnv);
+        await verifyInstallation(currentInstallation, currentInstallation.version, pnpmEnv, scopedOverride);
       } catch (error: any) { rollbackError = error.message; }
       const message = `Pi update to ${currentCandidate.version} failed: ${installFailure.message}; ${rollbackError ? `rollback was incomplete: ${rollbackError}` : `previous Pi version ${currentInstallation.version} was restored and verified`}`;
       const failure: any = new Error(message);

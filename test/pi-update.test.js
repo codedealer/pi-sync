@@ -79,11 +79,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.PI_MANAGER_LOG, args.join(' ') + '\\n');
+const selectedPnpmBin = process.env.PNPM_HOME ? (process.platform === 'win32' ? process.env.PNPM_HOME : path.join(process.env.PNPM_HOME, 'bin')) : null;
+const selectedBinOnPath = selectedPnpmBin ? (process.env.PATH || '').split(path.delimiter).includes(selectedPnpmBin) : false;
+fs.appendFileSync(process.env.PI_MANAGER_ENV_LOG, JSON.stringify({ manager: path.basename(process.argv[1]).replace(/-script\\.cjs$/, ''), args, pnpmHome: process.env.PNPM_HOME || null, selectedBinOnPath }) + '\\n');
+if (process.env.PNPM_HOME && process.env.PNPM_HOME !== process.env.PI_PREFIX) process.exit(1);
+if (process.env.PNPM_HOME && !selectedBinOnPath) process.exit(1);
 if (args[0] === 'root' && args[1] === '--global') { console.log(process.env.PI_GLOBAL_ROOT); process.exit(0); }
 if (args[0] === 'list' && args[1] === '--global' && args[2] === '--depth' && args[3] === '0' && args[4] === '--json') { console.log(JSON.stringify([{ dependencies: { [${JSON.stringify(packageName)}]: { path: process.env.PI_PACKAGE_PATH } } }])); process.exit(0); }
 if (args[0] === 'prefix' && args[1] === '--global') { console.log(process.env.PI_PREFIX); process.exit(0); }
 if (args[0] === 'bin' && args[1] === '--global') { console.log(process.env.PI_GLOBAL_BIN); process.exit(0); }
 if (args[0] !== process.env.PI_INSTALL_COMMAND || !args.includes('--global')) process.exit(3);
+if (process.env.PI_READ_ONLY === '1') { console.error('EACCES: selected pnpm home is read-only'); process.exit(1); }
 const spec = args.at(-1);
 const version = spec.slice(spec.lastIndexOf('@') + 1);
 let pkg;
@@ -152,12 +158,14 @@ globalThis.fetch = async (url, options) => {
     PI_INSTALL_COMMAND: manager === 'npm' ? 'install' : 'add',
     PI_METADATA: metadataPath,
     PI_MANAGER_LOG: log,
+    PI_MANAGER_ENV_LOG: path.join(root, 'manager-env.jsonl'),
+    PNPM_HOME: undefined,
     PI_SETUP_MANIFEST: path.join(repo, 'pi-sync.json'),
     PI_PACKAGE_JSON: path.join(packageRoot, 'package.json'),
     PI_OTHER_ROOT: path.join(root, 'other-global-root'),
     NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
   };
-  return { root, repo, agentDir, packageRoot, originalRepoFiles, env, log, metadataPath, fakeBin, managerScript };
+  return { root, repo, agentDir, prefix, executableDir, packageRoot, originalRepoFiles, env, log, metadataPath, fakeBin, managerScript };
 }
 
 async function addFakeManager(f, manager) {
@@ -324,6 +332,110 @@ test('verifiable global pnpm installations use pnpm add with scripts disabled', 
   }
   assert.ok(calls.some((call) => call.startsWith('add --global --ignore-scripts')));
   assert.deepEqual(await snapshotRepo(f.repo), f.originalRepoFiles);
+});
+test('PI_SYNC_PI_PNPM_HOME scopes Pi Update discovery and apply to the selected pnpm installation', async (t) => {
+  const f = await fixture(t, { manager: 'pnpm' });
+  const originalPnpmHome = process.env.PNPM_HOME;
+  const unrelatedBin = path.join(f.root, 'unrelated-bin');
+  await fs.mkdir(unrelatedBin);
+  await fs.writeFile(path.join(unrelatedBin, process.platform === 'win32' ? 'pi.cmd' : 'pi'), 'unrelated launcher');
+  const incomingPath = f.env.PATH.split(path.delimiter).filter((entry) => entry !== f.executableDir).join(path.delimiter);
+  const env = { ...f.env, PATH: `${unrelatedBin}${path.delimiter}${incomingPath}`, PI_SYNC_PI_PNPM_HOME: f.prefix };
+  const preview = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], env);
+  assert.equal(preview.status, 0, preview.stderr + preview.stdout);
+  assert.equal(json(preview).localVersion, '1.0.0');
+  assert.equal(json(preview).installationMethod, 'pnpm');
+  const applied = run(['pi-update', '--repo', f.repo, '--agent-dir', f.agentDir], env);
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout);
+  assert.equal(json(applied).installedVersion, '1.2.0');
+  const calls = (await fs.readFile(path.join(f.root, 'manager-env.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(calls.length > 0);
+  assert.ok(calls.every((call) => call.pnpmHome === f.prefix), JSON.stringify(calls));
+  assert.ok(calls.every((call) => call.selectedBinOnPath), JSON.stringify(calls));
+  assert.equal(process.env.PNPM_HOME, originalPnpmHome, 'the caller environment is not mutated');
+});
+
+test('PI_SYNC_PI_PNPM_HOME updates only its selected installation when another Pi is first on PATH', async (t) => {
+  const selected = await fixture(t, { manager: 'pnpm' });
+  const other = await fixture(t, { manager: 'npm' });
+  const otherPackageBefore = await fs.readFile(path.join(other.packageRoot, 'package.json'), 'utf8');
+  const otherLauncher = await fs.realpath(path.join(other.executableDir, process.platform === 'win32' ? 'pi.cmd' : 'pi'));
+  const env = {
+    ...selected.env,
+    PATH: [other.executableDir, selected.executableDir, selected.fakeBin, other.fakeBin, process.env.PATH].join(path.delimiter),
+    PI_SYNC_PI_PNPM_HOME: selected.prefix,
+  };
+  const result = run(['pi-update', '--repo', selected.repo, '--agent-dir', selected.agentDir], env);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(json(result).installedVersion, '1.2.0');
+  assert.equal(await fs.readFile(path.join(selected.packageRoot, 'package.json'), 'utf8').then((text) => JSON.parse(text).version), '1.2.0');
+  assert.equal(await fs.readFile(path.join(other.packageRoot, 'package.json'), 'utf8'), otherPackageBefore);
+  assert.equal(await fs.realpath(path.join(other.executableDir, process.platform === 'win32' ? 'pi.cmd' : 'pi')), otherLauncher);
+  const calls = (await fs.readFile(path.join(selected.root, 'manager-env.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(calls.length > 0);
+  assert.ok(calls.every((call) => call.manager === 'pnpm' && call.pnpmHome === selected.prefix && call.selectedBinOnPath), JSON.stringify(calls));
+});
+
+test('PI_SYNC_PI_PNPM_HOME previews read-only home and apply fails without changing either installation', async (t) => {
+  const selected = await fixture(t, { manager: 'pnpm' });
+  const other = await fixture(t, { manager: 'npm' });
+  const selectedBefore = await fs.readFile(path.join(selected.packageRoot, 'package.json'), 'utf8');
+  const otherBefore = await fs.readFile(path.join(other.packageRoot, 'package.json'), 'utf8');
+  const launcherName = process.platform === 'win32' ? 'pi.cmd' : 'pi';
+  const selectedLauncherPath = path.join(selected.executableDir, launcherName);
+  const otherLauncherPath = path.join(other.executableDir, launcherName);
+  const selectedLauncherBefore = await fs.realpath(selectedLauncherPath);
+  const otherLauncherBefore = await fs.realpath(otherLauncherPath);
+  const env = { ...selected.env, PI_SYNC_PI_PNPM_HOME: selected.prefix, PI_READ_ONLY: '1' };
+  const preview = run(['pi-update', '--dry-run', '--repo', selected.repo, '--agent-dir', selected.agentDir], env);
+  assert.equal(preview.status, 0, preview.stderr + preview.stdout);
+  assert.equal(json(preview).localVersion, '1.0.0');
+  const applied = run(['pi-update', '--repo', selected.repo, '--agent-dir', selected.agentDir], env);
+  assert.notEqual(applied.status, 0);
+  assert.match(json(applied).error, /read-only/);
+  assert.equal(await fs.readFile(path.join(selected.packageRoot, 'package.json'), 'utf8'), selectedBefore);
+  assert.equal(await fs.readFile(path.join(other.packageRoot, 'package.json'), 'utf8'), otherBefore);
+  assert.equal(await fs.realpath(selectedLauncherPath), selectedLauncherBefore);
+  assert.equal(await fs.realpath(otherLauncherPath), otherLauncherBefore);
+  const calls = (await fs.readFile(path.join(selected.root, 'manager-env.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(calls.some((call) => call.args[0] === 'add'));
+  assert.ok(calls.every((call) => call.manager === 'pnpm' && call.pnpmHome === selected.prefix && call.selectedBinOnPath), JSON.stringify(calls));
+});
+
+test('PI_SYNC_PI_PNPM_HOME uses the selected home for update failure and rollback', async (t) => {
+  if (process.platform === 'win32') return;
+  const behavior = `const marker = process.env.PI_MANAGER_LOG + '.first'; if (!fs.existsSync(marker)) { fs.writeFileSync(marker, '1'); process.exit(9); }`;
+  const selected = await fixture(t, { manager: 'pnpm', managerBehavior: behavior });
+  const env = { ...selected.env, PI_SYNC_PI_PNPM_HOME: selected.prefix };
+  const result = run(['pi-update', '--repo', selected.repo, '--agent-dir', selected.agentDir], env);
+  assert.notEqual(result.status, 0);
+  assert.match(json(result).error, /previous Pi version 1\.0\.0 was restored and verified/);
+  assert.equal(await fs.readFile(path.join(selected.packageRoot, 'package.json'), 'utf8').then((text) => JSON.parse(text).version), '1.0.0');
+  const calls = (await fs.readFile(path.join(selected.root, 'manager-env.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(calls.some((call) => call.args[0] === 'add' && call.args.at(-1).endsWith('@1.2.0')));
+  assert.ok(calls.some((call) => call.args[0] === 'add' && call.args.at(-1).endsWith('@1.0.0')));
+  assert.ok(calls.every((call) => call.manager === 'pnpm' && call.pnpmHome === selected.prefix && call.selectedBinOnPath), JSON.stringify(calls));
+});
+
+test('PI_SYNC_PI_PNPM_HOME rejects empty and relative paths before manager discovery', async (t) => {
+  const f = await fixture(t, { manager: 'pnpm' });
+  for (const value of ['', 'relative/pnpm']) {
+    const result = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], { ...f.env, PI_SYNC_PI_PNPM_HOME: value });
+    assert.notEqual(result.status, 0);
+    assert.match(json(result).error, /PI_SYNC_PI_PNPM_HOME.*absolute path/);
+  }
+  const missingHome = path.join(f.root, 'missing-pnpm-home');
+  const missing = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], { ...f.env, PI_SYNC_PI_PNPM_HOME: missingHome });
+  assert.notEqual(missing.status, 0);
+  assert.match(json(missing).error, /PI_SYNC_PI_PNPM_HOME.*existing readable pnpm home directory/);
+  const unmanagedHome = path.join(f.root, 'unmanaged-pnpm-home');
+  await fs.mkdir(unmanagedHome);
+  const unmanaged = run(['pi-update', '--dry-run', '--repo', f.repo, '--agent-dir', f.agentDir], { ...f.env, PI_SYNC_PI_PNPM_HOME: unmanagedHome });
+  assert.notEqual(unmanaged.status, 0);
+  assert.match(json(unmanaged).error, /does not contain a verifiable global pnpm installation/);
+  const calls = await managerCalls(f.log);
+  assert.ok(calls.length > 0);
+  assert.ok(calls.every((call) => call.startsWith('root --global') || call.startsWith('bin --global')));
 });
 
 test('pnpm rollback verifies when the content-addressed store relocates the same version', async (t) => {
